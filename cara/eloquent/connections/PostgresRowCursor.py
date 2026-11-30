@@ -1,0 +1,61 @@
+"""The cursor every ``PostgresConnection`` statement runs on: rows as plain
+``dict`` objects, column name to value.
+
+psycopg2's ``RealDictCursor`` builds each row in Python, one ``__setitem__``
+call per column (``RealDictRow``): a page read of 500 rows by 26 columns is
+13,000 interpreter calls, and in a planner's lock hold that was 18 ms of
+every turn (``tests/test_perf_ledger_write_path_postgres.py``). Here the
+driver hands back its tuples and each row is one ``dict(zip(...))``, built in
+C: the same mapping (a later column of a repeated name wins, as it did there)
+in about a quarter of the time.
+
+Imported only by ``PostgresConnection.set_cursor``: psycopg2 is an optional
+dependency of the framework.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from psycopg2.extensions import cursor as _Cursor
+
+
+class PostgresRowCursor(_Cursor):
+    """A psycopg2 cursor whose fetches return ``dict`` rows."""
+
+    def _names(self) -> list[str]:
+        return [column.name for column in self.description]
+
+    def fetchone(self) -> dict[str, Any] | None:
+        row = super().fetchone()
+        return None if row is None else dict(zip(self._names(), row))
+
+    def fetchmany(self, size: int | None = None) -> list[dict[str, Any]]:
+        rows = super().fetchmany() if size is None else super().fetchmany(size)
+        return self._rows(rows)
+
+    def fetchall(self) -> list[dict[str, Any]]:
+        return self._rows(super().fetchall())
+
+    def __iter__(self):
+        # The driver's own iterator is the cursor itself (``next`` on it is
+        # the C fetch): ``for row in`` it would come back here.
+        rows = super().__iter__()
+        names = None
+        while True:
+            try:
+                row = next(rows)
+            except StopIteration:
+                return
+            if names is None:
+                names = self._names()
+            yield dict(zip(names, row))
+
+    def _rows(self, rows: list[tuple]) -> list[dict[str, Any]]:
+        if not rows:
+            return []
+        names = self._names()
+        return [dict(zip(names, row)) for row in rows]
+
+
+__all__ = ["PostgresRowCursor"]

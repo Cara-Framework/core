@@ -545,9 +545,9 @@ class PostgresConnection(PostgresScopedReads, BaseConnection):
         return self.transaction_level
 
     def set_cursor(self):
-        from psycopg2.extras import RealDictCursor  # local: heavy optional dep
+        from .PostgresRowCursor import PostgresRowCursor  # local: heavy optional dep
 
-        self._cursor = self._connection.cursor(cursor_factory=RealDictCursor)
+        self._cursor = self._connection.cursor(cursor_factory=PostgresRowCursor)
         return self._cursor
 
     def query(self, query, bindings=(), results="*"):
