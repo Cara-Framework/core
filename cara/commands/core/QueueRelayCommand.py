@@ -29,6 +29,10 @@ class _RelayLoop(CommandBase):
     def _iteration_has_failures(self, result: dict[str, int]) -> bool:
         return False
 
+    def _open_wake_listener(self, _driver):
+        """What the idle loop waits on besides ``stop``; None = the poll alone."""
+        return None
+
     @staticmethod
     def _has_activity(result: dict[str, int]) -> bool:
         return any(
@@ -68,8 +72,37 @@ class _RelayLoop(CommandBase):
             signal.signal(signal.SIGTERM, _request_stop)
 
         driver = Queue.driver("amqp")
+        listener = None
         if not once:
             self._start_sidecars(driver, stop)
+            listener = self._open_wake_listener(driver)
+        try:
+            self._run_iterations(
+                driver=driver,
+                metric=metric,
+                stop=stop,
+                once=once,
+                interval=interval,
+                callback=callback,
+                listener=listener,
+            )
+        finally:
+            if listener is not None:
+                listener.close()
+        metric.set(0)
+        return 0
+
+    def _run_iterations(
+        self,
+        *,
+        driver,
+        metric,
+        stop: threading.Event,
+        once: bool,
+        interval: float,
+        callback,
+        listener,
+    ) -> None:
         while not stop.is_set():
             try:
                 maintain_connection = getattr(
@@ -108,16 +141,12 @@ class _RelayLoop(CommandBase):
                 stop.wait(min(max(interval, 1.0), 5.0))
                 continue
             if once:
-                return 0
+                return
             if not self._has_activity(result):
-                wakeup = getattr(driver, "_relay_wakeup", None)
-                if wakeup is None:
+                if listener is None:
                     stop.wait(interval)
                 else:
-                    wakeup.wait(interval)
-                    wakeup.clear()
-        metric.set(0)
-        return 0
+                    listener.wait(interval, stop)
 
     def _start_sidecars(self, _driver, _stop: threading.Event) -> None:
         """Start background work that must not share the loop's wall time."""
@@ -185,6 +214,19 @@ class QueueRelayCommand(_RelayLoop):
             int(result.get(key, 0) or 0)
             for key in ("retried", "settle_lost", "quarantined")
         )
+
+    def _open_wake_listener(self, driver):
+        """Wake on ``QueueJobDeliveryStore.RELAY_CHANNEL``: a settled execution
+        frees a broker-window slot, a dispatch makes a row due.
+
+        Polling alone refilled a freed slot only at the next tick, so every
+        slot idled half an interval per job on average (lane throughput was
+        refill-bound, load proof 2026-10-29). The window still equals the
+        pool's concurrency: a deeper window would queue rows in RabbitMQ
+        where the fair claim can no longer reorder them, and a newly arrived
+        tenant would wait behind them.
+        """
+        return driver.open_relay_listener()
 
     def _start_sidecars(self, driver, stop: threading.Event) -> None:
         """Sample the ledger gauges on their own thread, off the publish loop."""

@@ -169,6 +169,9 @@ class QueueJobDeliveryStore:
     #: is caught up, and a run never walks the whole retained ledger.
     BODY_REDACTION_LOOKBACK_DAYS = 7
     POST_HOOK_LEASE_SECONDS = 300
+    #: The ``NOTIFY`` channel that wakes the relay: every ``register`` and
+    #: terminal ``settle`` notifies it in its own statement (``_relay_wake_sql``).
+    RELAY_CHANNEL = "queue_job_delivery_relay"
 
     def __init__(self, application: Any, driver: Any, options: dict[str, Any]):
         self.application = application
@@ -530,7 +533,7 @@ class QueueJobDeliveryStore:
         }
 
     register = _DeliveryConfiguration._delivery_register
-    publish_after_commit = _DeliveryConfiguration._delivery_publish_after_commit
+    open_relay_listener = _DeliveryConfiguration._delivery_open_relay_listener
     replay_from_ledger = _DeliveryConfiguration._delivery_replay_from_ledger
     publish_one = _DeliveryConfiguration._delivery_publish_one
     _claim_publish = _DeliveryConfiguration._delivery_claim_publish

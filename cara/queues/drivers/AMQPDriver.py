@@ -113,7 +113,6 @@ class AMQPDriver(HasColoredOutput, _QueueContract):
         # while a single thread's publishes stay ordered through its
         # own channel.
         self._tls = threading.local()
-        self._relay_wakeup = threading.Event()
         self._runtime_health_cache: dict[tuple[str, tuple[str, ...]], float] = {}
         # The last delivery-metrics snapshot and its monotonic stamp, served
         # between refreshes.
@@ -455,7 +454,7 @@ class AMQPDriver(HasColoredOutput, _QueueContract):
         _AMQPDelivery._amqp_delivery_retry_quarantined_terminal_hooks
     )
     schedule = _AMQPDelivery._amqp_delivery_schedule
-    wake_outbox_relay = _AMQPDelivery._amqp_delivery_wake_outbox_relay
+    open_relay_listener = _AMQPDelivery._amqp_delivery_open_relay_listener
 
     _acquire_thread_connection = _AMQPBroker._amqp_broker_acquire_thread_connection
     _bounded_queue_argument = staticmethod(

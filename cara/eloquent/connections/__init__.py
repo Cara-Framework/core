@@ -7,6 +7,10 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "ConnectionFactory": (".ConnectionFactory", "ConnectionFactory"),
     "ConnectionResolver": (".ConnectionResolver", "ConnectionResolver"),
     "PostgresConnection": (".PostgresConnection", "PostgresConnection"),
+    "PostgresNotificationListener": (
+        ".PostgresNotificationListener",
+        "PostgresNotificationListener",
+    ),
     "PostgresPool": (".PostgresPool", "PostgresPool"),
     "PostgresRowCursor": (".PostgresRowCursor", "PostgresRowCursor"),
     "PostgresScopedReads": (".PostgresScopedReads", "PostgresScopedReads"),
@@ -26,6 +30,7 @@ __all__ = [
     "ConnectionFactory",
     "ConnectionResolver",
     "PostgresConnection",
+    "PostgresNotificationListener",
     "PostgresPool",
     "PostgresRowCursor",
     "PostgresScopedReads",

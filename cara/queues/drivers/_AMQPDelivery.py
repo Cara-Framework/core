@@ -158,7 +158,6 @@ def _amqp_delivery_register_immediate_delivery(
                 ),
                 lane_key=relay_lane_of(job),
             )
-            self._delivery_store.publish_after_commit(job_id)
     except UniqueDeliveryConflict as conflict:
         return conflict.job_id
     return job_id
@@ -297,9 +296,9 @@ def _amqp_delivery_dispatch_due_delayed_jobs(self) -> dict[str, int]:
     return self._delayed_store.dispatch_due()
 
 
-def _amqp_delivery_wake_outbox_relay(self) -> None:
-    """Best-effort in-process hint; durable polling remains authoritative."""
-    self._relay_wakeup.set()
+def _amqp_delivery_open_relay_listener(self) -> Any:
+    """The session the relay waits on between iterations (``RELAY_CHANNEL``)."""
+    return self._delivery_store.open_relay_listener()
 
 
 def _amqp_delivery_relay_publish_once(self) -> dict[str, int]:

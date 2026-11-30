@@ -322,15 +322,19 @@ class _SettlementDB:
         }
         self.statements = []
 
-    def statement(self, sql, params):
+    def select_one(self, sql, params):
+        # The settlement and its relay wake-up are one statement.
         self.statements.append(sql)
-        assert sql.startswith("UPDATE queue_job_delivery SET status = %s")
+        assert sql.startswith(
+            "WITH settled AS (UPDATE queue_job_delivery SET status = %s"
+        )
+        assert sql.endswith("SELECT settled.job_id, pg_notify(%s, '') FROM settled")
         if (
             self.row["status"] != params[6]
             or self.row["lease_token"] != params[7]
             or self.row["job_id"] != params[5]
         ):
-            return 0
+            return None
         self.row.update(
             {
                 "status": params[0],
@@ -341,7 +345,7 @@ class _SettlementDB:
                 ),
             }
         )
-        return 1
+        return {"job_id": self.row["job_id"]}
 
     def select(self, sql, params):
         assert "post_hooks_completed_at IS NULL" in sql

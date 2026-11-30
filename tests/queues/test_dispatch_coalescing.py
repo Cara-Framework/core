@@ -118,9 +118,6 @@ class _Ledger:
     def mark_retry_scheduled(self, *_a, **_k):
         return None
 
-    def publish_after_commit(self, _job_id):
-        return None
-
     @staticmethod
     def execution_timeout_for(_job):
         return 300

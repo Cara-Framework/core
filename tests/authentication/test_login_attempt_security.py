@@ -10,7 +10,7 @@ from cara.exceptions import (
     AuthenticationConfigurationException,
     ServiceUnavailableException,
 )
-from cara.testing import CacheFake
+from cara.testing import CacheFake, SignInLockoutFake
 
 
 def tracker_module():
@@ -56,6 +56,7 @@ def _configure_tracker(module, monkeypatch) -> None:
 def test_lock_read_failure_denies_authentication(monkeypatch) -> None:
     module = tracker_module()
     _configure_tracker(module, monkeypatch)
+    monkeypatch.setattr(module, "_lockouts", SignInLockoutFake())
     monkeypatch.setattr(
         module,
         "Cache",
@@ -69,16 +70,25 @@ def test_lock_read_failure_denies_authentication(monkeypatch) -> None:
     assert exc_info.value.retry_after == 5
 
 
+def _broken(*_args, **_kwargs):
+    raise OSError("database down")
+
+
+def test_account_lock_read_failure_denies_authentication(monkeypatch) -> None:
+    module = tracker_module()
+    _configure_tracker(module, monkeypatch)
+    monkeypatch.setattr(module, "_lockouts", SimpleNamespace(locked_until=_broken))
+
+    with pytest.raises(ServiceUnavailableException) as exc_info:
+        module.LoginAttemptTracker.assert_unlocked("user@example.com", None)
+
+    assert exc_info.value.status_code == 503
+
+
 def test_failure_counter_backend_error_is_not_treated_as_zero(monkeypatch) -> None:
     module = tracker_module()
     _configure_tracker(module, monkeypatch)
-    monkeypatch.setattr(
-        module,
-        "Cache",
-        SimpleNamespace(
-            increment=lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError())
-        ),
-    )
+    monkeypatch.setattr(module, "_lockouts", SimpleNamespace(record_failure=_broken))
 
     with pytest.raises(ServiceUnavailableException):
         module.LoginAttemptTracker.record_failure(
@@ -119,6 +129,7 @@ def tracker(monkeypatch):
     module = tracker_module()
     _configure_tracker(module, monkeypatch)
     monkeypatch.setattr(module, "Cache", CacheFake())
+    monkeypatch.setattr(module, "_lockouts", SignInLockoutFake())
     monkeypatch.setattr(module, "Log", SimpleNamespace(warning=lambda *_a, **_k: None))
     return module.LoginAttemptTracker
 

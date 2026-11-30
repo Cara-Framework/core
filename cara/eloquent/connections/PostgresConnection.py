@@ -17,6 +17,7 @@ from ..query.grammars import PostgresGrammar
 from ..query.processors import PostgresPostProcessor
 from ..schema.platforms import PostgresPlatform
 from .BaseConnection import BaseConnection
+from .PostgresNotificationListener import PostgresNotificationListener
 from .PostgresPool import PostgresPool
 from .PostgresScopedReads import PostgresScopedReads, scope_snapshot
 
@@ -335,6 +336,19 @@ class PostgresConnection(PostgresScopedReads, BaseConnection):
         if idle_since is None or not window or window <= 0:
             return True
         return time.monotonic() - idle_since >= window
+
+    def open_listener(self, channel: str) -> PostgresNotificationListener:
+        """A ``LISTEN`` session on ``channel``: a connection of its own,
+        outside the pool, opened (and re-opened) on the listener's first wait."""
+        try:
+            import psycopg2  # local: heavy optional dep
+        except ModuleNotFoundError as exc:
+            raise DriverNotFoundException(
+                "The PostgreSQL driver is not installed; install psycopg2-binary."
+            ) from exc
+        return PostgresNotificationListener(
+            partial(psycopg2.connect, **self._connect_kwargs()), channel
+        )
 
     def _connect_with_retry(self, psycopg2):
         """Create a new psycopg2 connection with exponential backoff on 'too many clients'."""

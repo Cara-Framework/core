@@ -191,7 +191,6 @@ class DurableDelayedJobStore:
                 ["retrying", available_at, attempts, now, db_job_id],
             )
 
-        self.delivery_store.publish_after_commit(job_id)
         self._transition("scheduled")
         return job_id
 

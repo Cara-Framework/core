@@ -310,6 +310,18 @@ class DatabaseManager:
                 session.open = 0
                 session.close_connection()
 
+    def listener(self, channel: str, connection=None):
+        """A ``PostgresNotificationListener`` on ``channel``, on a session of
+        its own (never the pool's, never a transaction's)."""
+        name = self._resolve_connection_name(connection)
+        instance = self._new_connection_instance(name, connect=False)
+        open_listener = getattr(instance, "open_listener", None)
+        if not callable(open_listener):
+            raise ConfigurationException(
+                f"Connection '{name}' cannot LISTEN; notifications need PostgreSQL."
+            )
+        return open_listener(channel)
+
     @staticmethod
     def _discard_session(session) -> None:
         """End ``session``'s driver connection so it is never pooled again."""

@@ -20,7 +20,7 @@ import pytest
 from cara.authentication import LoginLocked
 from cara.exceptions import ServiceUnavailableException
 from cara.http import current_request
-from cara.testing import CacheFake
+from cara.testing import CacheFake, SignInLockoutFake
 
 _OWNER = "owner@example.com"
 
@@ -46,6 +46,8 @@ def env(monkeypatch):
     )
     cache = CacheFake()
     monkeypatch.setattr(module, "Cache", cache)
+    lockouts = SignInLockoutFake()
+    monkeypatch.setattr(module, "_lockouts", lockouts)
     monkeypatch.setattr(module, "Log", SimpleNamespace(warning=lambda *_a, **_k: None))
     clock = _Clock()
     monkeypatch.setattr(module, "_clock", clock)
@@ -54,6 +56,7 @@ def env(monkeypatch):
         tracker=module.LoginAttemptTracker,
         settings=settings,
         cache=cache,
+        lockouts=lockouts,
         clock=clock,
     )
     module._HELD_OUTSIDE_REQUEST.reset(token)
@@ -94,7 +97,8 @@ def test_a_burst_from_many_sources_is_admitted_only_up_to_the_account_limit(
         _in(request, env.tracker.record_failure, _OWNER, f"10.9.0.{index}")
     with pytest.raises(LoginLocked):
         env.tracker.assert_unlocked(_OWNER, "198.51.100.1")
-    assert env.cache.all()[env.tracker._failure_key(_OWNER)] == 50
+    digest = env.tracker.identifier_digest(_OWNER)
+    assert env.lockouts.rows[digest]["failures"] == 50
 
 
 def test_a_success_releases_its_slot(env) -> None:
@@ -154,7 +158,7 @@ def test_a_refusal_for_full_slots_writes_no_lock_and_hints_the_window(env) -> No
         _in(_Request(), env.tracker.assert_unlocked, _OWNER, "203.0.113.2")
 
     assert refused.value.retry_after_seconds == env.tracker._reservation_seconds()
-    assert env.cache.get(env.tracker._lock_key(_OWNER)) is None
+    assert env.lockouts.rows == {}
 
 
 def test_an_owner_with_a_few_parallel_tabs_is_neither_refused_nor_locked(
@@ -167,7 +171,7 @@ def test_an_owner_with_a_few_parallel_tabs_is_neither_refused_nor_locked(
         _in(tab, env.tracker.record_success, _OWNER)
 
     env.tracker.assert_unlocked(_OWNER, "198.51.100.7")
-    assert env.cache.get(env.tracker._lock_key(_OWNER)) is None
+    assert env.lockouts.rows == {}
 
 
 def test_a_check_without_a_source_reserves_nothing(env) -> None:

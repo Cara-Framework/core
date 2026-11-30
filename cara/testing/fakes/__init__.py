@@ -24,6 +24,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "QueuedJob": (".QueuedJob", "QueuedJob"),
     "SentMail": (".SentMail", "SentMail"),
     "SentNotification": (".SentNotification", "SentNotification"),
+    "SignInLockoutFake": (".SignInLockoutFake", "SignInLockoutFake"),
 }
 
 __all__ = [
@@ -38,6 +39,7 @@ __all__ = [
     "QueuedJob",
     "SentMail",
     "SentNotification",
+    "SignInLockoutFake",
 ]
 
 _install_lazy_exports(__name__, _LAZY_EXPORTS)

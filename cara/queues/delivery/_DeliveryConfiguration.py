@@ -9,7 +9,6 @@ from typing import Any
 import pendulum
 
 from cara.exceptions import QueueException
-from cara.facades import Log
 from cara.queues.contracts import UniqueJob
 from cara.queues.JobClassResolver import JobClassResolver
 from cara.queues.serializers import SignedJsonJobSerializer
@@ -150,7 +149,11 @@ def _delivery_register(
                 int(coalesce_delay_seconds or 0),
             )
     lane_key = "" if lane_key is None else self._bounded_text(lane_key, "lane_key", 128)
+    # The row and the relay's wake-up are ONE statement: ``pg_notify`` in
+    # the INSERT's transaction is delivered at its commit and dropped at its
+    # rollback, and only when a row was actually written (``_relay_wake_sql``).
     insert_sql = (
+        "WITH registered AS ("
         f"INSERT INTO {self.table} ("
         "job_id, db_job_id, replay_of, replay_requested_by, replay_reason, "
         "payload_sha256, signed_envelope, "
@@ -166,7 +169,7 @@ def _delivery_register(
         "%s, %s, %s, %s, %s, %s, 0, NULL, NULL, "
         "NULL, NULL, NULL, "
         "%s, %s, %s, 0, %s, NULL, NULL, NULL, NULL, %s, %s"
-        ") ON CONFLICT DO NOTHING RETURNING job_id"
+        ") ON CONFLICT DO NOTHING RETURNING job_id) " + _relay_wake_sql("registered")
     )
     insert_bindings = [
         job_id,
@@ -190,6 +193,7 @@ def _delivery_register(
         available_at,
         now,
         now,
+        self.RELAY_CHANNEL,
     ]
     expected = {
         "payload_sha256": digest,
@@ -301,25 +305,28 @@ def _debounced_due(
     return max(available_at, now.add(seconds=int(delay_seconds)))
 
 
-def _delivery_publish_after_commit(self, job_id: str) -> None:
-    """Wake the broker-independent relay after commit without doing I/O."""
+def _relay_wake_sql(written: str) -> str:
+    """The SELECT that ends a data-modifying CTE named ``written``: it returns
+    the written ``job_id`` and wakes the relay (``RELAY_CHANNEL``, one binding)
+    in the SAME statement, so the wake-up costs no round trip of its own.
 
-    def _wake_hint() -> None:
-        wake = getattr(self.driver, "wake_outbox_relay", None)
-        if not callable(wake):
-            return
-        try:
-            wake()
-        except Exception as exc:
-            Log.warning(
-                "Queue delivery %s relay wake hint failed; durable polling "
-                "remains authoritative: %s",
-                job_id,
-                exc,
-                category="cara.queue.delivery",
-            )
+    ``pg_notify`` inside the writer's transaction is delivered when it commits
+    and dropped when it rolls back, so the relay never wakes for a row it
+    cannot see yet and never misses one it can; a write that matched nothing
+    returns no row and notifies nothing. It ends every write where a row
+    becomes due (a dispatch, a replay, a scheduled retry: ``register``) and
+    where an execution leaves the broker window (every terminal ``settle``),
+    so a freed slot is refilled within a round trip, not a poll interval
+    (``QueueRelayCommand``). Identical notifications in one transaction fold
+    into one. The relay's poll stays the authority: a lost notification costs
+    one interval, never a row.
+    """
+    return f"SELECT {written}.job_id, pg_notify(%s, '') FROM {written}"
 
-    self._db().after_commit(_wake_hint)
+
+def _delivery_open_relay_listener(self) -> Any:
+    """The relay's ``LISTEN`` session on :attr:`RELAY_CHANNEL`."""
+    return self._db().listener(self.RELAY_CHANNEL)
 
 
 def _delivery_replay_from_ledger(
@@ -519,7 +526,6 @@ def _open_replay(self, source_job_id: str, *, operator: str, reason: str) -> str
             # The replay waits in its source's lane (a seller's channel).
             lane_key=self._row_value(source, "lane_key") or None,
         )
-        self.publish_after_commit(replay_job_id)
         return replay_job_id
 
 

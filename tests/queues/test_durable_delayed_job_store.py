@@ -72,7 +72,6 @@ class _DeliveryStore:
     def __init__(self, *, fail_source_settle=False):
         self.registered = []
         self.settled = []
-        self.after_commit = []
         self.fail_source_settle = fail_source_settle
 
     def register(self, **kwargs):
@@ -83,9 +82,6 @@ class _DeliveryStore:
         if self.fail_source_settle:
             raise QueueException("source settlement failed")
         self.settled.append((job_id, token, db))
-
-    def publish_after_commit(self, job_id):
-        self.after_commit.append(job_id)
 
     def publish_due(self):
         return {
@@ -181,8 +177,10 @@ def test_schedule_registers_future_v2_delivery_and_settles_source_atomically():
 
     assert db.events == ["begin", "commit"]
     assert ledger.settled == [("source-1", "lease-1", db)]
-    assert ledger.after_commit == [job_id]
+    # The row is registered in the retry's transaction: its INSERT wakes
+    # the relay at that commit (``_relay_wake_sql``).
     registered = ledger.registered[0]
+    assert registered["db"] is db
     payload = registered["payload"]
     assert payload["job_id"] == job_id
     assert payload["_tenant_mode"] == "tenant"
@@ -314,7 +312,6 @@ def test_retry_transaction_rollback_publishes_nothing():
         )
 
     assert db.events == ["begin", "rollback"]
-    assert ledger.after_commit == []
 
 
 class _FacadeApplication:

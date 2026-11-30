@@ -5,10 +5,10 @@ common single-IP brute-force case but leaves a distributed-attack blind
 spot: N addresses × the per-IP ceiling against one account stays under
 every per-IP limit while still affording a credential-guessing budget.
 
-This helper closes that gap by counting failures **per identity (email)**
-in the cache, per source and across sources, inside the rolling
-``FAILURE_WINDOW_SECONDS`` window. A successful login clears the counters so
-a legitimate typo-then-recover doesn't escalate.
+This helper closes that gap by counting failures **per identity (email)**,
+per source and across sources, inside the ``login_failure_window_seconds``
+window. A successful login clears the counters so a legitimate
+typo-then-recover doesn't escalate.
 
 The source is locked, not the account (DoS hardening)
 -----------------------------------------------------
@@ -24,10 +24,16 @@ lands on the attempt:
     a bound on how many guesses any pool of addresses can buy.
   * A password reset opens both, because proving the inbox outranks both.
 
-Storage is the ``Cache`` facade so the state survives restarts and is shared
-across workers without sticky sessions. The cache is the authority for this
-security gate: when it cannot answer, authentication stops with a retryable
-service-unavailable response instead of silently removing account protection.
+Storage is split by what losing it costs. The ACCOUNT counter and the
+account-wide lock are durable: one ``sign_in_lockout`` row per address
+(``SignInLockoutStore``), so a cache flush or failover cannot hand a
+distributed guess a fresh budget. The per-source counters and locks, and the
+in-flight reservations, stay in the ``Cache`` facade: losing them costs one
+source a fresh five-guess budget that the durable account counter still
+bounds, and reservations are transient by construction. Both are the
+authority for this security gate: when either cannot answer, authentication
+stops with a retryable service-unavailable response instead of silently
+removing account protection.
 
 An admitted attempt holds a reservation (in-flight accounting)
 ---------------------------------------------------------------
@@ -64,10 +70,12 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import threading
 import time
 import weakref
 from contextvars import ContextVar
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from cara.configuration import config
@@ -80,6 +88,7 @@ from cara.http import current_request
 from cara.support import email_mask, mask_ip
 
 from .LoginLocked import LoginLocked
+from .SignInLockoutStore import SignInLockoutStore
 
 # Maximum entries to keep in the per-email distinct-IP set, whose only job is
 # finding the per-IP counters to clear. Bounds cache footprint under a
@@ -93,6 +102,8 @@ _logger = logging.getLogger("cara.authentication.login_attempts")
 # without sleeping. Windows only need to agree to well under a window across
 # hosts, which NTP-synchronised hosts do.
 _clock = time.time
+# The durable account counter; a module attribute so a test swaps the store.
+_lockouts = SignInLockoutStore()
 # Reservations this request holds, keyed weakly on the request object: the
 # tracker runs in a worker thread per call (``run_in_thread`` copies the
 # context, so a ContextVar set there is lost), while the request object is
@@ -105,10 +116,10 @@ _HELD_OUTSIDE_REQUEST: ContextVar[list[str] | None] = ContextVar(
 
 
 class LoginAttemptTracker:
-    """Stateless Cache-backed brute-force counter.
+    """Stateless brute-force counter over the cache and ``sign_in_lockout``.
 
     Class-method API rather than an instance + DI because the helper has no
-    construction-time state — it only reads/writes the cache.
+    construction-time state — it only reads/writes its two stores.
     """
 
     @staticmethod
@@ -125,10 +136,19 @@ class LoginAttemptTracker:
 
     @staticmethod
     def _failure_window_seconds() -> int:
-        return LoginAttemptTracker._positive_setting(
+        """At most ``SignInLockoutStore.MAX_WINDOW_SECONDS``: a stored row
+        does not record its window's length, and the retention prune reads a
+        window that started that long ago as ended."""
+        value = LoginAttemptTracker._positive_setting(
             "security.login_failure_window_seconds",
             600,
         )
+        if value > SignInLockoutStore.MAX_WINDOW_SECONDS:
+            raise AuthenticationConfigurationException(
+                "security.login_failure_window_seconds must be at most "
+                f"{SignInLockoutStore.MAX_WINDOW_SECONDS}"
+            )
+        return value
 
     @staticmethod
     def _lock_duration_seconds() -> int:
@@ -170,14 +190,6 @@ class LoginAttemptTracker:
         return value
 
     @staticmethod
-    def _failure_key(email: str) -> str:
-        return f"login_fails:{LoginAttemptTracker._digest(email)}"
-
-    @staticmethod
-    def _lock_key(email: str) -> str:
-        return f"login_locked:{LoginAttemptTracker._digest(email)}"
-
-    @staticmethod
     def _in_flight_prefix(email: str) -> str:
         return f"login_inflight:{LoginAttemptTracker._digest(email)}:"
 
@@ -204,13 +216,17 @@ class LoginAttemptTracker:
         return f"login_fails_ip:{LoginAttemptTracker._digest(email)}:{ip_digest}"
 
     @staticmethod
-    def _cache_unavailable(
+    def _now() -> datetime:
+        return datetime.fromtimestamp(_clock(), UTC)
+
+    @staticmethod
+    def _unavailable(
         operation: str,
         email: str,
         exc: Exception,
     ) -> ServiceUnavailableException:
         _logger.error(
-            "login security cache %s failed for %s",
+            "login security store %s failed for %s",
             operation,
             email_mask(email),
             exc_info=exc,
@@ -238,20 +254,25 @@ class LoginAttemptTracker:
         """
         if not email:
             return
+        now = cls._now()
         try:
-            locked_until = Cache.get(cls._lock_key(email), strict=True)
-            if not locked_until and isinstance(ip, str) and ip.strip():
-                locked_until = Cache.get(
+            account_locked_until = _lockouts.locked_until(cls._digest(email), now)
+        except Exception as exc:
+            raise cls._unavailable("lock read", email, exc) from exc
+        if account_locked_until is not None:
+            remaining = (account_locked_until - now).total_seconds()
+            raise LoginLocked(max(1, math.ceil(remaining)))
+        if isinstance(ip, str) and ip.strip():
+            try:
+                source_locked = Cache.get(
                     cls._source_lock_key(email, cls._digest(ip.strip())), strict=True
                 )
-        except Exception as exc:
-            raise cls._cache_unavailable("lock read", email, exc) from exc
-        if locked_until:
-            # The cache TTL gives us the remaining window; we don't store it
-            # explicitly so a recovered cache instance with a fresh key still
-            # emits the right retry hint.
-            raise LoginLocked(cls._lock_duration_seconds())
-        if isinstance(ip, str) and ip.strip():
+            except Exception as exc:
+                raise cls._unavailable("source lock read", email, exc) from exc
+            if source_locked:
+                # The cache keeps no expiry to read back; the full duration
+                # is the safe hint.
+                raise LoginLocked(cls._lock_duration_seconds())
             cls._reserve(email)
 
     @classmethod
@@ -263,6 +284,8 @@ class LoginAttemptTracker:
         the failure BEFORE it releases its slot. Any attempt is therefore in
         the in-flight sum, the failure count, or both at every instant, so
         concurrent admissions cannot all see room that only one of them has.
+        The failure count is the durable one (``sign_in_lockout``), committed
+        by ``record_failure`` before its slot is released.
         """
         window = cls._reservation_seconds()
         index = int(_clock() // window)
@@ -275,11 +298,15 @@ class LoginAttemptTracker:
             # INCRBY 0 is the counter namespace's read (``get`` reads values,
             # not counters); it may create an empty counter, which is harmless.
             in_flight += Cache.increment(f"{prefix}{index - 1}", 0, ttl)
-            failures = Cache.increment(
-                cls._failure_key(email), 0, cls._failure_window_seconds()
+        except Exception as exc:
+            raise cls._unavailable("reservation", email, exc) from exc
+        try:
+            failures = _lockouts.failures(
+                cls._digest(email), cls._now(), cls._failure_window_seconds()
             )
         except Exception as exc:
-            raise cls._cache_unavailable("reservation", email, exc) from exc
+            cls._refund(email, key)
+            raise cls._unavailable("failure read", email, exc) from exc
         if int(failures) + int(in_flight) > cls._account_lock_failures():
             cls._refund(email, key)
             # No lock was written: the slots free themselves as the attempts
@@ -337,7 +364,7 @@ class LoginAttemptTracker:
                 # would hand a later attempt a slot nobody released.
                 Cache.increment(key, 1, ttl)
         except Exception as exc:
-            raise cls._cache_unavailable("reservation release", email, exc) from exc
+            raise cls._unavailable("reservation release", email, exc) from exc
 
     @classmethod
     def _read_ip_set(cls, email: str) -> list[str]:
@@ -355,13 +382,13 @@ class LoginAttemptTracker:
         try:
             raw = Cache.get(key, strict=True)
         except Exception as exc:
-            raise cls._cache_unavailable("IP-set read", email, exc) from exc
+            raise cls._unavailable("IP-set read", email, exc) from exc
         if not raw:
             return []
         try:
             decoded = json.loads(raw)
         except (TypeError, ValueError) as exc:
-            raise cls._cache_unavailable("IP-set decode", email, exc) from exc
+            raise cls._unavailable("IP-set decode", email, exc) from exc
         if not isinstance(decoded, list) or any(
             not isinstance(item, str)
             or len(item) != 64
@@ -369,7 +396,7 @@ class LoginAttemptTracker:
             for item in decoded
         ):
             exc = ValueError("login IP-set state is malformed")
-            raise cls._cache_unavailable("IP-set validation", email, exc) from exc
+            raise cls._unavailable("IP-set validation", email, exc) from exc
         return decoded
 
     @classmethod
@@ -384,7 +411,7 @@ class LoginAttemptTracker:
                 strict=True,
             )
         except Exception as exc:
-            raise cls._cache_unavailable("IP-set write", email, exc) from exc
+            raise cls._unavailable("IP-set write", email, exc) from exc
 
     @classmethod
     def record_failure(cls, email: str | None, ip: str) -> int:
@@ -392,22 +419,24 @@ class LoginAttemptTracker:
         ``login_max_failures``, the account at ``login_account_lock_failures``.
 
         Returns the post-increment per-email count (0 only when email is
-        missing). A cache failure raises a retryable service-unavailable error.
+        missing). A store failure raises a retryable service-unavailable error.
         """
         if not email:
             return 0
         if not isinstance(ip, str) or not ip.strip():
             raise ValueError("Login failure tracking requires a source IP")
         ip = ip.strip()
+        lock_failures = cls._account_lock_failures()
         try:
-            count = Cache.increment(
-                cls._failure_key(email),
-                1,
-                cls._failure_window_seconds(),
+            count, _locked_until = _lockouts.record_failure(
+                cls._digest(email),
+                cls._now(),
+                window_seconds=cls._failure_window_seconds(),
+                lock_failures=lock_failures,
+                lock_seconds=cls._lock_duration_seconds(),
             )
         except Exception as exc:
-            raise cls._cache_unavailable("failure increment", email, exc) from exc
-        count = int(v) if (v := count) is not None else 0
+            raise cls._unavailable("failure increment", email, exc) from exc
 
         # Track the per-IP failure count + add this IP to the per-email
         # distinct-IP set, which is how a success finds the counters to clear.
@@ -426,7 +455,7 @@ class LoginAttemptTracker:
                 else 0
             )
         except Exception as exc:
-            raise cls._cache_unavailable("per-IP increment", email, exc) from exc
+            raise cls._unavailable("per-IP increment", email, exc) from exc
 
         ip_digest = cls._digest(ip)
         ips = cls._read_ip_set(email)
@@ -436,8 +465,14 @@ class LoginAttemptTracker:
 
         if per_ip_count >= cls._max_failures():
             cls._lock_source(email, ip, ip_digest)
-        if count >= cls._account_lock_failures():
-            cls._lock_account(email, count)
+        if count >= lock_failures:
+            # The upsert above engaged the durable lock in the same statement.
+            Log.warning(
+                f"LoginAttemptTracker: locking account {email_mask(email)} — "
+                f"reason=failures_across_sources(count={count}), "
+                f"window={cls._failure_window_seconds()}s",
+                category="security.login",
+            )
         # Last: the failure is counted above, so freeing the slot now never
         # leaves the attempt counted nowhere.
         cls._release(email)
@@ -462,7 +497,7 @@ class LoginAttemptTracker:
                 strict=True,
             )
         except Exception as exc:
-            raise cls._cache_unavailable("source lock write", email, exc) from exc
+            raise cls._unavailable("source lock write", email, exc) from exc
         Log.warning(
             f"LoginAttemptTracker: locking source {mask_ip(ip)} out of "
             f"{email_mask(email)}, window={cls._failure_window_seconds()}s",
@@ -470,31 +505,14 @@ class LoginAttemptTracker:
         )
 
     @classmethod
-    def _lock_account(cls, email: str, count: int) -> None:
-        try:
-            Cache.put(
-                cls._lock_key(email),
-                "1",
-                cls._lock_duration_seconds(),
-                strict=True,
-            )
-        except Exception as exc:
-            raise cls._cache_unavailable("lock write", email, exc) from exc
-        Log.warning(
-            f"LoginAttemptTracker: locking account {email_mask(email)} — "
-            f"reason=failures_across_sources(count={count}), "
-            f"window={cls._failure_window_seconds()}s",
-            category="security.login",
-        )
-
-    @classmethod
     def record_success(cls, email: str | None) -> None:
         """Clear the failure counter after a successful login.
 
-        Lock keys are NOT cleared on success — a locked account would have
-        hit the 429 path and never reached the success branch. Belt-and-
-        suspenders: even if a race let a request through, leaving the lock
-        key in place forces the next request through ``assert_unlocked``.
+        Locks are NOT cleared on success — a locked account would have hit
+        the 429 path and never reached the success branch. Belt-and-
+        suspenders: even if a race let a request through, a live account lock
+        stays in place and forces the next request through
+        ``assert_unlocked``.
 
         The per-email distinct-IP set + every per-IP counter touched in the
         current window are also cleared so the next window starts clean.
@@ -502,20 +520,20 @@ class LoginAttemptTracker:
         if not email:
             return
         try:
-            Cache.forget(cls._failure_key(email))
+            _lockouts.record_success(cls._digest(email), cls._now())
         except Exception as exc:
-            raise cls._cache_unavailable("failure clear", email, exc) from exc
+            raise cls._unavailable("failure clear", email, exc) from exc
         # Wipe the per-IP counters and the IP set so a fresh login session
         # doesn't carry stale per-IP buckets into the next window.
         for ip_digest in cls._read_ip_set(email):
             try:
                 Cache.forget(cls._per_ip_digest_key(email, ip_digest))
             except Exception as exc:
-                raise cls._cache_unavailable("per-IP clear", email, exc) from exc
+                raise cls._unavailable("per-IP clear", email, exc) from exc
         try:
             Cache.forget(cls._ip_set_key(email))
         except Exception as exc:
-            raise cls._cache_unavailable("IP-set clear", email, exc) from exc
+            raise cls._unavailable("IP-set clear", email, exc) from exc
         cls._release(email)
 
     @classmethod
@@ -529,7 +547,7 @@ class LoginAttemptTracker:
         lockout from a throwaway IP and the owner couldn't recover until the
         TTL elapses — turning the brute-force defense into a DoS vector.
 
-        Cache failures are surfaced. A partial clear remains safe and a retry
+        Store failures are surfaced. A partial clear remains safe and a retry
         completes the idempotent cleanup.
 
         Also drops the per-email distinct-IP set + every per-IP counter so
@@ -538,31 +556,41 @@ class LoginAttemptTracker:
         if not email:
             return
         try:
-            Cache.forget(cls._failure_key(email))
+            _lockouts.clear(cls._digest(email))
         except Exception as exc:
-            raise cls._cache_unavailable("failure clear", email, exc) from exc
-        try:
-            Cache.forget(cls._lock_key(email))
-        except Exception as exc:
-            raise cls._cache_unavailable("lock clear", email, exc) from exc
+            raise cls._unavailable("lock clear", email, exc) from exc
         for ip_digest in cls._read_digests(cls._locked_sources_key(email), email):
             try:
                 Cache.forget(cls._source_lock_key(email, ip_digest))
             except Exception as exc:
-                raise cls._cache_unavailable("source lock clear", email, exc) from exc
+                raise cls._unavailable("source lock clear", email, exc) from exc
         try:
             Cache.forget(cls._locked_sources_key(email))
         except Exception as exc:
-            raise cls._cache_unavailable("locked-sources clear", email, exc) from exc
+            raise cls._unavailable("locked-sources clear", email, exc) from exc
         for ip_digest in cls._read_ip_set(email):
             try:
                 Cache.forget(cls._per_ip_digest_key(email, ip_digest))
             except Exception as exc:
-                raise cls._cache_unavailable("per-IP clear", email, exc) from exc
+                raise cls._unavailable("per-IP clear", email, exc) from exc
         try:
             Cache.forget(cls._ip_set_key(email))
         except Exception as exc:
-            raise cls._cache_unavailable("IP-set clear", email, exc) from exc
+            raise cls._unavailable("IP-set clear", email, exc) from exc
+
+    @classmethod
+    def prune_lockouts(cls, retention_days: int, batch_size: int) -> int:
+        """Delete one batch of ``sign_in_lockout`` rows whose failure window
+        and account lock both ended ``retention_days`` ago or earlier (the
+        rows of addresses nobody signs in to; every other row is deleted by a
+        success, a reset or an unlock). Returns the rows deleted; the caller
+        drains batches. Run by the worker's nightly retention ladder."""
+        days = int(retention_days)
+        if days < 1:
+            raise AuthenticationConfigurationException(
+                "sign-in lockout retention must be at least one day"
+            )
+        return _lockouts.prune_expired(cls._now() - timedelta(days=days), batch_size)
 
     @staticmethod
     def _digest(value: str) -> str:

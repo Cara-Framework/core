@@ -12,6 +12,7 @@ from cara.exceptions import QueueException
 from cara.facades import Log
 from cara.queues.tracking.JobTracker import JobTracker
 
+from ._DeliveryConfiguration import _relay_wake_sql
 from .DeliveryLeaseLost import DeliveryLeaseLost
 
 QueueJobDeliveryStore: type
@@ -174,12 +175,15 @@ def _delivery_settle(
         raise QueueException(f"Invalid queue delivery terminal status: {status}.")
     database = db or self._db()
     now = pendulum.now("UTC")
-    affected = database.statement(
-        f"UPDATE {self.table} SET status = %s, completed_at = %s, "
+    # The row leaves its queue's broker window and the relay is woken to
+    # refill the slot at this commit, in one statement (``_relay_wake_sql``).
+    settled = database.select_one(
+        f"WITH settled AS (UPDATE {self.table} SET status = %s, completed_at = %s, "
         "terminal_reason = %s, lease_token = NULL, "
         "lease_expires_at = NULL, post_hooks_completed_at = "
         "COALESCE(post_hooks_completed_at, %s), updated_at = %s "
-        "WHERE job_id = %s AND status = %s AND lease_token = %s",
+        "WHERE job_id = %s AND status = %s AND lease_token = %s "
+        "RETURNING job_id) " + _relay_wake_sql("settled"),
         [
             status,
             now,
@@ -189,9 +193,10 @@ def _delivery_settle(
             job_id,
             self.STATUS_PROCESSING,
             lease_token,
+            self.RELAY_CHANNEL,
         ],
     )
-    if not self._affected(affected):
+    if settled is None:
         existing = database.select_one(
             f"SELECT status FROM {self.table} WHERE job_id = %s",
             [job_id],

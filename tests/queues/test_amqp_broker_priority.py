@@ -180,9 +180,6 @@ def test_direct_push_prefers_job_stage_over_driver_default(monkeypatch):
         "register",
         lambda **kwargs: captured.append(kwargs),
     )
-    monkeypatch.setattr(
-        driver.delivery_store, "publish_after_commit", lambda _job_id: None
-    )
 
     with Tenancy.as_tenant(5):
         driver.push(PriorityJob(2), options={})

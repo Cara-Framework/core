@@ -1,9 +1,11 @@
 """Framework-owned tables, declared as models.
 
-Cara writes four tables of its own: the ``failed_job`` dead-letter table
+Cara writes five tables of its own: the ``failed_job`` dead-letter table
 (``cara.queues.drivers``), the queue delivery ledger pair
-(``cara.queues.delivery.QueueJobDeliveryStore``), and the ``schema_operation``
-ledger evolve mode records applied changes in (``schema:apply``). For as long as these lived
+(``cara.queues.delivery.QueueJobDeliveryStore``), the ``schema_operation``
+ledger evolve mode records applied changes in (``schema:apply``), and the
+``sign_in_lockout`` account counter of the login lockout
+(``cara.authentication.SignInLockoutStore``). For as long as these lived
 only as hand-written migrations, every product had to carry a private copy of
 their DDL under a ``MODEL_LESS`` escape marker — the single exception that kept
 "the migration directory is a function of the models" from being literally
@@ -32,6 +34,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
         "QueueJobDeliveryHookRetryAudit",
     ),
     "SchemaOperation": (".SchemaOperation", "SchemaOperation"),
+    "SignInLockout": (".SignInLockout", "SignInLockout"),
 }
 
 __all__ = [
@@ -39,6 +42,7 @@ __all__ = [
     "QueueJobDelivery",
     "QueueJobDeliveryHookRetryAudit",
     "SchemaOperation",
+    "SignInLockout",
 ]
 
 _install_lazy_exports(__name__, _LAZY_EXPORTS)
