@@ -18,7 +18,9 @@ from cara.commands.core.QueueWorkCommand import QueueWorkCommand
 from cara.queues.LeaseHeartbeat import LeaseHeartbeat
 from tests.queues.test_queue_work_durable_consumer import _Manager
 
-lifecycle = sys.modules["cara.commands.core._QueueWorkLifecycle"]
+# The one door a worker dies through on purpose (``_ForcedExit``); the
+# lifecycle module only routes to it.
+door = sys.modules["cara.commands.core._ForcedExit"]
 
 
 class _Exited(Exception):
@@ -40,7 +42,7 @@ def test_a_forced_exit_hands_back_every_held_lease_first(monkeypatch):
         events.append(f"exit:{code}")
         raise _Exited
 
-    monkeypatch.setattr(lifecycle.os, "_exit", _exit)
+    monkeypatch.setattr(door.os, "_exit", _exit)
 
     with pytest.raises(_Exited):
         QueueWorkCommand._force_terminate_for_redelivery(

@@ -22,6 +22,7 @@ import time
 
 import pytest
 
+from cara.exceptions import IdempotencyOverlapException
 from cara.queues.idempotency import MakesIdempotentBase
 from cara.queues.LeaseHeartbeat import LeaseHeartbeat
 from cara.testing.fakes.CacheFake import CacheFake
@@ -130,21 +131,17 @@ def test_a_lease_another_run_took_is_never_renewed_or_recreated(cache, fast_hear
     assert cache.touches == [], "a renewal extended a lease this run no longer held"
 
 
-def test_a_run_that_only_waited_on_another_owner_keeps_no_cooldown(cache, monkeypatch):
+def test_a_run_that_only_met_another_owner_keeps_no_cooldown(cache):
     owner = _PullOrders()
     _lock_key(owner)
     assert owner.acquire_job_lock() is True
 
-    async def _waited():
-        return None  # the owner's lease ran out; nothing was polled
-
-    waiter = _PullOrders()
-    monkeypatch.setattr(waiter, "wait_for_completion", _waited)
-
     async def never():
-        raise AssertionError("the waiter must not run the callback")
+        raise AssertionError("the overlap must not run the callback")
 
-    assert asyncio.run(waiter.wrap_with_idempotency(never)) is None
+    # Put back behind the owner (a throttle), never settled as done.
+    with pytest.raises(IdempotencyOverlapException):
+        asyncio.run(_PullOrders().wrap_with_idempotency(never))
     assert not cache.has(COOLDOWN_KEY), "a run that never polled kept the cooldown"
 
     # The lease is gone now: the next tick of the poll runs at once instead
@@ -159,20 +156,15 @@ def test_a_run_that_only_waited_on_another_owner_keeps_no_cooldown(cache, monkey
     assert polled == ["poll"]
 
 
-def test_a_waiter_that_lost_the_acquire_race_keeps_no_cooldown(cache, monkeypatch):
-    waiter = _PullOrders()
-    monkeypatch.setattr(waiter, "is_job_locked", lambda: False)
-    monkeypatch.setattr(waiter, "acquire_job_lock", lambda: False)
-
-    async def _waited():
-        return None
-
-    monkeypatch.setattr(waiter, "wait_for_completion", _waited)
+def test_a_run_that_lost_the_acquire_race_keeps_no_cooldown(cache, monkeypatch):
+    loser = _PullOrders()
+    monkeypatch.setattr(loser, "acquire_job_lock", lambda: False)
 
     async def never():
         raise AssertionError("the race loser must not run the callback")
 
-    assert asyncio.run(waiter.wrap_with_idempotency(never)) is None
+    with pytest.raises(IdempotencyOverlapException):
+        asyncio.run(loser.wrap_with_idempotency(never))
     assert not cache.has(COOLDOWN_KEY)
 
 

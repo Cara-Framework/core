@@ -175,7 +175,7 @@ class _Counter:
         return SimpleNamespace(inc=lambda: None)
 
 
-def test_missed_and_skipped_fires_reach_the_task_counter(monkeypatch) -> None:
+def test_missed_and_overrun_fires_reach_the_task_counter(monkeypatch) -> None:
     counter = _Counter()
     monkeypatch.setattr(
         driver_module,
@@ -189,7 +189,7 @@ def test_missed_and_skipped_fires_reach_the_task_counter(monkeypatch) -> None:
 
     assert counter.labels_seen == [
         {"task": "close_billing_periods", "outcome": "missed"},
-        {"task": "close_billing_periods", "outcome": "skipped"},
+        {"task": "close_billing_periods", "outcome": "overrun"},
     ]
 
 
@@ -216,7 +216,14 @@ def test_registration_exports_every_outcome_series_at_zero(monkeypatch) -> None:
 
     assert counter.labels_seen == [
         {"task": "sweep_amazon_mcf_preflight", "outcome": outcome}
-        for outcome in ("success", "failure", "throttled", "missed", "skipped")
+        for outcome in (
+            "success",
+            "failure",
+            "throttled",
+            "missed",
+            "skipped",
+            "overrun",
+        )
     ]
 
 
@@ -327,7 +334,7 @@ def test_a_restart_rebuilds_executors_from_unmutated_settings(monkeypatch) -> No
             return None
 
     engine = ModuleType("cara.scheduling.drivers._BackgroundEngine")
-    engine.BackgroundEngine = _PoppingScheduler
+    engine._BackgroundEngine = _PoppingScheduler
     monkeypatch.setitem(sys.modules, "cara.scheduling.drivers._BackgroundEngine", engine)
     settings = {"executors": {"probes": {"type": "threadpool", "max_workers": 2}}}
 

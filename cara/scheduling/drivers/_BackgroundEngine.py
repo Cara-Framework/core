@@ -1,4 +1,4 @@
-"""BackgroundEngine — the engine ``APSchedulerDriver`` runs.
+"""_BackgroundEngine — the engine ``APSchedulerDriver`` runs.
 
 APScheduler's ``BackgroundScheduler`` plus one thing a job may ask of it from
 its own executor thread: bring its next run forward (``bring_forward``).
@@ -18,7 +18,7 @@ from apscheduler.schedulers.base import STATE_RUNNING
 _logger = logging.getLogger("cara.scheduling")
 
 
-class BackgroundEngine(BackgroundScheduler):
+class _BackgroundEngine(BackgroundScheduler):
     """A ``BackgroundScheduler`` whose next runs a job thread can move forward.
 
     Every job-store read or write takes the engine's job-store lock, and

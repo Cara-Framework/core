@@ -34,12 +34,21 @@ from cara.queues import ConcurrencyExceeded, JobThrottledException
 from cara.scheduling.contracts import SchedulingContract
 
 from . import _ScheduleTriggers
+from ._PoolTicks import (
+    _DEFAULT_EXECUTOR,
+    _job_pool,
+    _mark_pool_tick,
+    _pools_in_use,
+    _refuse_quiet_pools,
+)
 from ._ScheduleCatchUp import _catch_up_run_time, _wrap_catch_up, _zero_owed_series
 
 _logger = logging.getLogger("cara.scheduling")
 
-#: Every ``outcome`` a fire records on ``scheduled_tasks_total``.
-_OUTCOMES = ("success", "failure", "throttled", "missed", "skipped")
+#: Every ``outcome`` a fire records on ``scheduled_tasks_total``. ``skipped``
+#: is a gate's refusal; ``overrun`` is the engine's: the previous fire is
+#: still running or still waiting for a thread of its pool.
+_OUTCOMES = ("success", "failure", "throttled", "missed", "skipped", "overrun")
 
 # A failed overlap-lock release is retried this many times, a short pause
 # apart, before its token is left for the next fire to release: a cache blip
@@ -60,8 +69,13 @@ def _zero_outcome_series(identifier: str) -> None:
             MetricsBase.scheduled_tasks_total.labels(task=identifier, outcome=outcome)
 
 
-def _instrument_scheduled(identifier: str, callback: Callable) -> Callable:
-    """Wrap a scheduled callback with Prometheus counter + histogram."""
+def _instrument_scheduled(
+    identifier: str, callback: Callable, executor: str = _DEFAULT_EXECUTOR
+) -> Callable:
+    """Wrap a scheduled callback with Prometheus counter + histogram.
+
+    Each fire stamps its own pool's tick (``_PoolTicks``).
+    """
     try:
         metrics = MetricsBase
     except ImportError:
@@ -82,10 +96,8 @@ def _instrument_scheduled(identifier: str, callback: Callable) -> Callable:
             pass
 
     def _mark_tick() -> None:
-        if metrics is None:
-            return
-        with contextlib.suppress(AttributeError, TypeError):
-            metrics.scheduler_last_tick_timestamp_seconds.set(_time.time())
+        if metrics is not None:
+            _mark_pool_tick(executor, metrics)
 
     def _sync_wrapped(*a, **kw):
         _mark_tick()
@@ -101,7 +113,7 @@ def _instrument_scheduled(identifier: str, callback: Callable) -> Callable:
             # rules do not double-count it (live 2026-11-01).
             _observe("throttled", _time.time() - start)
             raise
-        except (JobThrottledException, IdempotencyOverlapException):
+        except JobThrottledException, IdempotencyOverlapException:
             # A gate refused the fire before its body ran: this driver's
             # overlap lock, or the job's own (the previous run still holds
             # the lease, a cooldown, a rate limit). Nothing ran: "skipped".
@@ -288,11 +300,16 @@ def _job_missed_listener(event) -> None:
 
 
 def _job_max_instances_listener(event) -> None:
-    """Count a run skipped because its previous instance is still executing.
+    """Count a fire dropped because its previous one has not finished.
 
-    The engine already logs the skip at WARNING; this adds the metric.
+    That previous fire may be running or still queued for a thread: with
+    every thread of its pool held, a queued fire never reaches the misfire
+    check, so ``missed`` stays silent and this ``overrun`` count is the only
+    per-task trace of the wedge. Its own outcome, apart from a gate's
+    ``skipped``, so a rule can alert on it. The engine already logs it at
+    WARNING.
     """
-    _count_dropped_fire(event, "skipped")
+    _count_dropped_fire(event, "overrun")
 
 
 # ── Driver ────────────────────────────────────────────────────────────
@@ -338,7 +355,7 @@ class APSchedulerDriver(SchedulingContract):
         logging.getLogger("apscheduler.executors").setLevel(logging.ERROR)
 
     def _create_scheduler(self):
-        from ._BackgroundEngine import BackgroundEngine  # local: heavy optional dep
+        from ._BackgroundEngine import _BackgroundEngine  # local: heavy optional dep
 
         kwargs: dict[str, Any] = {}
         for key in ("jobstores", "executors", "job_defaults", "timezone"):
@@ -364,7 +381,7 @@ class APSchedulerDriver(SchedulingContract):
         kwargs["job_defaults"].setdefault("misfire_grace_time", 300)
         kwargs["job_defaults"].setdefault("coalesce", True)
 
-        scheduler = BackgroundEngine(**kwargs)
+        scheduler = _BackgroundEngine(**kwargs)
 
         # Wire error listener so job failures appear in Cara logs.
         try:
@@ -416,7 +433,6 @@ class APSchedulerDriver(SchedulingContract):
         if catch_up:
             _zero_owed_series(identifier)
             fire = _wrap_catch_up(identifier, fire, self._ask_again)
-        instrumented = _instrument_scheduled(identifier, fire)
         job_opts = dict(
             options.get("apscheduler_job_options", {})
             if isinstance(options, dict)
@@ -431,6 +447,8 @@ class APSchedulerDriver(SchedulingContract):
         if executor:
             job_opts.setdefault("executor", str(executor))
         self._refuse_undeclared_executor(identifier, job_opts.get("executor"))
+        pool = _job_pool(job_opts)
+        instrumented = _instrument_scheduled(identifier, fire, pool)
 
         # Opaque snapshot metadata rides options straight through to the
         # snapshot publisher. Re-registering an id replaces its metadata
@@ -447,6 +465,7 @@ class APSchedulerDriver(SchedulingContract):
             for jid, cb, tr, jo in self._job_registry
             if jid != identifier
         ]
+        new_pool = pool not in _pools_in_use(self._job_registry)
         self._job_registry.append((identifier, instrumented, trigger, job_opts))
         if catch_up:
             self._catch_up_ids.add(identifier)
@@ -472,6 +491,10 @@ class APSchedulerDriver(SchedulingContract):
                         "Failed to schedule job '%s': %s", identifier, e, exc_info=True
                     )
                 raise
+            # A pool's series starts with its first job, as at start(); a pool
+            # already ticking keeps its own stamps.
+            if new_pool:
+                _mark_pool_tick(pool, MetricsBase)
 
         if not silent:
             Log.info("Registered scheduled job '%s'.", identifier)
@@ -498,6 +521,9 @@ class APSchedulerDriver(SchedulingContract):
 
     def start(self) -> None:
         """Start (or restart) the scheduler with all registered jobs."""
+        _refuse_quiet_pools(
+            self._job_registry, self._settings.get("pool_tick_within_seconds")
+        )
         # Tear down a previously running instance.
         if self.scheduler.running:
             Log.info("Scheduler running — restarting with fresh instance.")
@@ -521,6 +547,10 @@ class APSchedulerDriver(SchedulingContract):
 
         job_count = len(self._job_registry)
         self.scheduler.start()
+        # Fresh pools: each one's staleness counts from now, so a pool that
+        # never fires after a restart goes stale on its own series.
+        for pool in _pools_in_use(self._job_registry):
+            _mark_pool_tick(pool, MetricsBase)
         Log.info("APScheduler started with %s jobs (background mode).", job_count)
 
     def _engine_job_options(self, identifier: str, trigger: Any, job_opts: dict) -> dict:
@@ -538,7 +568,7 @@ class APSchedulerDriver(SchedulingContract):
         outside a running engine (``run_all`` has no next run to move).
 
         Runs on the refused fire's executor thread, so it only hands the
-        move to the engine's thread (``BackgroundEngine.bring_forward``).
+        move to the engine's thread (``_BackgroundEngine.bring_forward``).
         """
         if not self.scheduler.running:
             return

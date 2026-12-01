@@ -30,6 +30,7 @@ import sys
 
 import pytest
 
+from cara.exceptions import IdempotencyOverlapException
 from cara.queues.idempotency import MakesIdempotentBase
 from cara.queues.LeaseHeartbeat import LeaseHeartbeat
 from cara.testing.fakes.CacheFake import CacheFake
@@ -119,24 +120,28 @@ def test_a_duplicate_of_a_finished_run_asks_the_cache_once(cache):
     assert cache.calls == [("get", "job_result")]
 
 
-def test_a_waiter_reads_the_result_with_one_get_per_poll(cache, monkeypatch):
+def test_an_overlap_asks_the_cache_twice_and_never_polls(cache, monkeypatch):
+    """Since 2026-12-01 an overlap is put back behind its owner, not parked
+    on it: one result GET, one lost SET NX, then the throttle. The old
+    waiter polled the result every five seconds for up to five minutes and
+    held its worker slot the whole time."""
     owner = _Push()
     owner._idempotency_key = owner.generate_idempotency_key()
     assert owner.acquire_job_lock() is True
+    cache.calls.clear()
 
-    async def _owner_finishes(_seconds):
-        owner.cache_result(None)
-        owner.release_job_lock()
-        cache.calls.clear()
+    async def _no_sleep(_seconds):
+        raise AssertionError("an overlap waited on its owner")
 
-    monkeypatch.setattr(orchestrator.asyncio, "sleep", _owner_finishes)
+    monkeypatch.setattr(orchestrator.asyncio, "sleep", _no_sleep)
 
     async def never():
         raise AssertionError("a held lease let a second run in")
 
-    # The owner returned None: the waiter must see "completed", not "absent".
-    assert asyncio.run(_Push().wrap_with_idempotency(never)) is None
-    assert cache.calls == [("get", "job_result")]
+    with pytest.raises(IdempotencyOverlapException):
+        asyncio.run(_Push().wrap_with_idempotency(never))
+    assert cache.calls == [("get", "job_result"), ("add", "job_lock")]
+    owner.release_job_lock()
 
 
 def test_a_run_leaves_no_counter_behind(cache):
@@ -148,22 +153,18 @@ def test_a_run_leaves_no_counter_behind(cache):
     assert not any(key.startswith("job_fence:") for key in cache.all()), cache.all()
 
 
-def test_a_held_lease_still_turns_the_second_run_away(cache, monkeypatch):
+def test_a_held_lease_still_turns_the_second_run_away(cache):
     owner = _Push()
     owner._idempotency_key = owner.generate_idempotency_key()
     assert owner.acquire_job_lock() is True
 
-    second = _Push()
-
-    async def _waited():
-        return None
-
-    monkeypatch.setattr(second, "wait_for_completion", _waited)
-
     async def never():
         raise AssertionError("a held lease let a second run in")
 
-    assert asyncio.run(second.wrap_with_idempotency(never)) is None
+    # Turned away as a throttle, never answered with None: a None return is
+    # settled as completed although this dispatch did no work.
+    with pytest.raises(IdempotencyOverlapException):
+        asyncio.run(_Push().wrap_with_idempotency(never))
     owner.release_job_lock()
 
 

@@ -48,6 +48,7 @@ def test_framework_models_are_discoverable():
         "QueueJobDelivery": "queue_job_delivery",
         "QueueJobDeliveryHookRetryAudit": "queue_job_delivery_hook_retry_audit",
         "SchemaOperation": "schema_operation",
+        "SignInLockout": "sign_in_lockout",
     }
 
 

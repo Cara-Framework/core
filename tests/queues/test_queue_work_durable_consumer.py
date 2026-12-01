@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from cara.commands.core.ActiveJobCancellationRegistry import ActiveJobCancellationRegistry
 from cara.commands.core.AMQPConnectionManager import AMQPConnectionManager
 from cara.commands.core.JobProcessor import JobProcessor
 from cara.commands.core.QueueWorkCommand import QueueWorkCommand
@@ -315,15 +316,35 @@ def test_async_handler_arms_and_cancels_hard_timeout_watchdog(monkeypatch):
     assert timers[0].cancelled is True
 
 
-def test_uncooperative_timeout_watchdog_hard_exits_worker(monkeypatch):
-    module = importlib.import_module("cara.commands.core.JobProcessor")
+def test_uncooperative_timeout_watchdog_hard_exits_an_unowned_run(monkeypatch):
+    """No worker owns the run: nothing else runs, so the door is taken at once."""
+    door = importlib.import_module("cara.commands.core._ForcedExit")
     exits = []
     monkeypatch.setattr(
-        module.os,
+        door.os,
         "_exit",
         lambda code: exits.append(code),
     )
 
-    JobProcessor._hard_kill_uncooperative_timeout(timeout_seconds=10)
+    JobProcessor._stop_after_ignored_timeout(timeout_seconds=10)
 
-    assert exits == [getattr(module.os, "EX_TEMPFAIL", 75)]
+    assert exits == [getattr(door.os, "EX_TEMPFAIL", 75)]
+
+
+def test_uncooperative_timeout_watchdog_asks_its_worker_to_stop(monkeypatch):
+    """An owned run's overrun stops its worker through the bounded shutdown;
+    the watchdog never exits the process itself (bystanders would keep a
+    spent attempt)."""
+    door = importlib.import_module("cara.commands.core._ForcedExit")
+    exits = []
+    monkeypatch.setattr(door.os, "_exit", lambda code: exits.append(code))
+    stops: list[str] = []
+    registry = ActiveJobCancellationRegistry(stop_worker=stops.append)
+
+    JobProcessor._stop_after_ignored_timeout(
+        timeout_seconds=10, cancellation_registry=registry
+    )
+
+    assert exits == []
+    assert len(stops) == 1
+    assert "10" in stops[0] and "timeout" in stops[0]

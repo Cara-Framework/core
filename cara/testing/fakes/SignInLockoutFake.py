@@ -15,7 +15,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from typing import Any
 
-from cara.authentication.SignInLockoutStore import SignInLockoutStore
+from cara.authentication import SignInLockoutStore
 
 
 class SignInLockoutFake:

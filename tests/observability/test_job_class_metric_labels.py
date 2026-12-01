@@ -39,7 +39,12 @@ def test_scheduler_wrapper_emits_tick_and_per_task_last_run() -> None:
     wrapped = _instrument_scheduled(task, lambda: "done")
 
     assert wrapped() == "done"
-    assert MetricsBase.scheduler_last_tick_timestamp_seconds._value.get() >= before
+    assert (
+        MetricsBase.scheduler_last_tick_timestamp_seconds.labels(
+            executor="default"
+        )._value.get()
+        >= before
+    )
     assert (
         MetricsBase.scheduled_task_last_run_timestamp_seconds.labels(
             task=task

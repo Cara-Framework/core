@@ -64,12 +64,15 @@ _MUTATION_METHODS = frozenset(
         "upsert",
     }
 )
-_ATOMIC_INVARIANT_METHODS = frozenset({"lock_for_update"})
+_ATOMIC_INVARIANT_METHODS = frozenset({"advisory_xact_lock", "lock_for_update"})
 #: A row-locking read is the SQL form of ``lock_for_update``: it holds rows
 #: for the caller's decision, an atomic invariant like any compare-and-set.
+#: An advisory lock is the same hold on a key instead of a row (the SQL form
+#: of ``DB.advisory_xact_lock``): it serializes the writers that take it.
 _MUTATING_SQL = re.compile(
     r"\b(?:INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM"
-    r"|FOR\s+(?:NO\s+KEY\s+)?UPDATE|FOR\s+(?:KEY\s+)?SHARE)\b"
+    r"|FOR\s+(?:NO\s+KEY\s+)?UPDATE|FOR\s+(?:KEY\s+)?SHARE"
+    r"|PG_(?:TRY_)?ADVISORY_(?:XACT_)?LOCK(?:_SHARED)?)\b"
 )
 
 

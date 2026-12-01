@@ -388,7 +388,7 @@ class QueueWorkCommand(MakesAutoReload, CommandBase):
     _drain_consumer_threads = _QueueWorkLifecycle._queue_work_drain_consumer_threads
     _join_threads_until = staticmethod(_QueueWorkLifecycle._queue_work_join_threads_until)
     _request_stop = _QueueWorkLifecycle._queue_work_request_stop
-    _force_terminate_for_redelivery = staticmethod(_ForcedExit.terminate_for_redelivery)
+    _force_terminate_for_redelivery = staticmethod(_ForcedExit._terminate_for_redelivery)
     _shutdown_drain_seconds = staticmethod(
         _QueueWorkLifecycle._queue_work_shutdown_drain_seconds
     )

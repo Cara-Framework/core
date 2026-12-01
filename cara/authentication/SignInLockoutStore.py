@@ -33,7 +33,7 @@ from typing import Any
 
 from cara.facades import DB
 
-TABLE = "sign_in_lockout"
+_TABLE = "sign_in_lockout"
 
 #: The miss count after this miss: 1 when the stored window ended at or
 #: before ``%s`` (the window floor), else one more than stored. Spelled once
@@ -44,7 +44,7 @@ _NEXT_FAILURES = (
 )
 
 _RECORD_FAILURE = (
-    f"INSERT INTO {TABLE} AS lockout "
+    f"INSERT INTO {_TABLE} AS lockout "
     "(email_digest, failures, window_started_at, locked_until, created_at, updated_at) "
     "VALUES (%s, 1, %s, CASE WHEN 1 >= %s THEN %s::timestamptz END, %s, %s) "
     "ON CONFLICT (email_digest) DO UPDATE SET "
@@ -59,11 +59,11 @@ _RECORD_FAILURE = (
 
 
 _PRUNE_EXPIRED = (
-    f"WITH expired AS (SELECT id FROM {TABLE} "
+    f"WITH expired AS (SELECT id FROM {_TABLE} "
     "WHERE window_started_at <= %s "
     "AND (locked_until IS NULL OR locked_until <= %s) "
     "ORDER BY id FOR UPDATE SKIP LOCKED LIMIT %s) "
-    f"DELETE FROM {TABLE} AS lockout USING expired WHERE lockout.id = expired.id"
+    f"DELETE FROM {_TABLE} AS lockout USING expired WHERE lockout.id = expired.id"
 )
 
 
@@ -79,7 +79,7 @@ class SignInLockoutStore:
     def failures(self, digest: str, now: datetime, window_seconds: int) -> int:
         """Misses counted in the window that is still open at ``now``."""
         row = DB.select_one(
-            f"SELECT failures FROM {TABLE} "
+            f"SELECT failures FROM {_TABLE} "
             "WHERE email_digest = %s AND window_started_at > %s",
             (digest, now - timedelta(seconds=window_seconds)),
         )
@@ -88,7 +88,7 @@ class SignInLockoutStore:
     def locked_until(self, digest: str, now: datetime) -> datetime | None:
         """When the account lock ends, or ``None`` if it is not up at ``now``."""
         row = DB.select_one(
-            f"SELECT locked_until FROM {TABLE} "
+            f"SELECT locked_until FROM {_TABLE} "
             "WHERE email_digest = %s AND locked_until > %s",
             (digest, now),
         )
@@ -134,12 +134,12 @@ class SignInLockoutStore:
         lock goes; a live lock (a success that raced past the check) stays,
         with its count cleared."""
         DB.statement(
-            f"DELETE FROM {TABLE} WHERE email_digest = %s "
+            f"DELETE FROM {_TABLE} WHERE email_digest = %s "
             "AND (locked_until IS NULL OR locked_until <= %s)",
             (digest, now),
         )
         DB.statement(
-            f"UPDATE {TABLE} SET failures = 0, updated_at = %s "
+            f"UPDATE {_TABLE} SET failures = 0, updated_at = %s "
             "WHERE email_digest = %s AND failures > 0",
             (now, digest),
         )
@@ -163,4 +163,4 @@ class SignInLockoutStore:
     def clear(self, digest: str) -> None:
         """Drop the counter and the lock (a password reset or unlock link
         proved the inbox)."""
-        DB.statement(f"DELETE FROM {TABLE} WHERE email_digest = %s", (digest,))
+        DB.statement(f"DELETE FROM {_TABLE} WHERE email_digest = %s", (digest,))

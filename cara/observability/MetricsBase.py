@@ -514,7 +514,9 @@ class MetricsBase:
     )
     scheduler_last_tick_timestamp_seconds = Gauge(
         metric_name("scheduler_last_tick_timestamp_seconds"),
-        "Unix timestamp when the scheduler most recently started a task tick.",
+        "Unix timestamp when the scheduler most recently started a task tick, "
+        "per executor pool.",
+        labelnames=("executor",),
         registry=REGISTRY,
     )
     scheduler_ready = Gauge(

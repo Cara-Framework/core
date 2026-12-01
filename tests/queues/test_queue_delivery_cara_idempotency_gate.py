@@ -18,7 +18,8 @@ from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import ResponseError
 
 from cara.context import Tenancy
-from cara.exceptions import IdempotencyGateFaultException
+from cara.exceptions import IdempotencyGateFaultException, IdempotencyOverlapException
+from cara.queues import JobThrottledException
 from cara.queues.idempotency import MakesIdempotentBase
 from cara.testing.fakes.CacheFake import CacheFake
 
@@ -196,22 +197,30 @@ def test_a_fault_at_the_lease_check_throttles_and_hands_the_cooldown_back(monkey
     assert not cache.has("collection_cooldown:orders"), "the retry would meet it"
 
 
-def test_a_fault_while_waiting_on_another_owner_throttles(monkeypatch):
-    """A waiter never ran either; the outage must not read as its failure."""
-    cache = _install(monkeypatch, _BrokenCache({}))
+def test_an_overlap_with_another_owner_throttles(monkeypatch):
+    """An overlap never ran either; it must not read as its failure.
+
+    It used to wait on the owner, where a cache fault was the one way out
+    that could fail it. Since 2026-12-01 it is put back at once: a throttle
+    the worker redelivers without spending an attempt, and deliberately not
+    a ``JobThrottledException``, which ``Bus`` settles as a quiet skip.
+    """
+    _install(monkeypatch, _BrokenCache({}))
     job = _Job()
     job._idempotency_key = job.generate_idempotency_key()
     assert job.acquire_job_lock() is True
 
-    async def _instant(_seconds: float) -> None:
-        cache.broken["has"] = _OUTAGE
+    async def _no_wait(_seconds: float) -> None:
+        raise AssertionError("an overlap waited on its owner")
 
-    monkeypatch.setattr(_orchestrator.asyncio, "sleep", _instant)
+    monkeypatch.setattr(_orchestrator.asyncio, "sleep", _no_wait)
     ran, body = _body_recorder()
 
-    with pytest.raises(IdempotencyGateFaultException):
+    with pytest.raises(IdempotencyOverlapException) as overlap:
         asyncio.run(_Job().wrap_with_idempotency(body))
     assert ran == []
+    assert overlap.value.is_throttle is True
+    assert not isinstance(overlap.value, JobThrottledException)
 
 
 def test_an_inline_dispatch_fails_at_its_caller_instead_of_skipping(monkeypatch):

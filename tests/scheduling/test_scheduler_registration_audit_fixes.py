@@ -79,7 +79,9 @@ class _Outcomes:
         self.scheduled_task_last_run_timestamp_seconds = SimpleNamespace(
             labels=lambda **_: inert
         )
-        self.scheduler_last_tick_timestamp_seconds = inert
+        self.scheduler_last_tick_timestamp_seconds = SimpleNamespace(
+            labels=lambda **_: inert
+        )
         self.scheduled_tasks_total = SimpleNamespace(labels=self._labels)
 
     def _labels(self, task: str, outcome: str):

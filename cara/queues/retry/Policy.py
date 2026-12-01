@@ -81,9 +81,7 @@ def default_max_throttle_attempts(
         return DEFAULT_MAX_THROTTLE_ATTEMPTS
     # The driver clamps the spread to 0.9 and floors a delay at 1 s.
     spacing = max(1.0, ceiling * (1.0 - min(max(fraction, 0.0), 0.9)))
-    outlast = math.ceil(
-        (max(run_seconds, 0.0) + THROTTLE_HOLDER_GRACE_SECONDS) / spacing
-    )
+    outlast = math.ceil((max(run_seconds, 0.0) + THROTTLE_HOLDER_GRACE_SECONDS) / spacing)
     # + the schedule's shorter first entries, + the delivery that then runs.
     return max(DEFAULT_MAX_THROTTLE_ATTEMPTS, len(backoff) + outlast + 1)
 

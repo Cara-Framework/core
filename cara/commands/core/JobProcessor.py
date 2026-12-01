@@ -233,7 +233,7 @@ class JobProcessor:
             cancellation_registry.request_worker_stop(reason)
         ):
             return
-        _ForcedExit.terminate_for_redelivery(reason=reason)
+        _ForcedExit._terminate_for_redelivery(reason=reason)
 
     # Framework-default retry policy used when the failing job does not
     # declare its own ``max_attempts`` / ``retry_backoff``. SINGLE-SOURCED

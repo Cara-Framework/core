@@ -51,7 +51,7 @@ setup(
         "python-multipart>=0.0.9",  # request form parsing
         "prometheus-client>=0.20",  # cara.observability.Metrics
         "watchdog>=4.0",  # CLI hot-reload file watcher
-        "httpx>=0.27",  # http client
+        "httpx[http2]>=0.27",  # http client; the shared clients open with http2=True
         "requests>=2.31",  # http client (sync)
         "loguru>=0.7",  # logging sink
         "cryptography>=42.0",  # cara.encryption

@@ -5,8 +5,11 @@ the watchdogs meant to catch stale work are themselves scheduled jobs, so
 they fall silent with it. The check therefore must NOT run on the scheduler:
 
 * the product schedules a tiny INLINE job (every minute) that calls
-  :func:`record_scheduler_tick` — an executed job, not just a live keep-alive
-  loop, so a wedged executor stops the tick too;
+  :func:`record_scheduler_tick` — an executed job, not a keep-alive loop. It
+  proves only the executor pool it runs on, so the product runs it on the
+  pool its work runs on, where a wedged pool stops it too (on a separate
+  probe pool it kept ticking through the wedge). Every pool's own tick is
+  the driver's per-pool gauge (``drivers/_PoolTicks``);
 * a process that is still alive (the API's health/status read) calls
   :func:`scheduler_status`. No tick for ``stale_after_seconds`` (default
   :data:`STALE_AFTER_SECONDS`) is ``delayed`` and, when the caller names an

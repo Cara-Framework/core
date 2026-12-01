@@ -161,6 +161,43 @@ def test_gate_persistence_locked_sql_read_is_an_atomic_invariant(tmp_path):
     assert KernelMembership.scan(manifest) == []
 
 
+def test_gate_persistence_advisory_lock_is_an_atomic_invariant(tmp_path):
+    """``pg_advisory_xact_lock`` (and ``DB.advisory_xact_lock``) hold a key
+    for the caller's writes: the key form of the lock ladder."""
+    manifest = make_manifest(tmp_path)
+    persistence = tmp_path / "commons" / "gates" / "persistence"
+    write(
+        persistence / "FoldLockRepository.py",
+        "class FoldLockRepository:\n"
+        "    def hold(self, tenant_id):\n"
+        '        DB.select_one("SELECT pg_advisory_xact_lock_shared("\n'
+        "            f\"hashtext('fold:{tenant_id}')) IS NULL AS held\")\n",
+    )
+    write(
+        persistence / "KeyLockRepository.py",
+        "class KeyLockRepository:\n"
+        "    def hold(self, key):\n"
+        "        DB.advisory_xact_lock(key)\n",
+    )
+
+    assert KernelMembership.scan(manifest) == []
+
+
+def test_gate_persistence_advisory_lock_read_is_still_query_only(tmp_path):
+    """Reading ``pg_locks`` takes no lock: the module stays query-only."""
+    manifest = make_manifest(tmp_path)
+    write(
+        tmp_path / "commons" / "gates" / "persistence" / "LockReportRepository.py",
+        "class LockReportRepository:\n"
+        "    def held(self):\n"
+        "        return DB.select(\"SELECT * FROM pg_locks WHERE locktype = 'advisory'\")\n",
+    )
+
+    findings = KernelMembership.scan(manifest)
+
+    assert any("query-only gate persistence module" in f.message for f in findings)
+
+
 def test_single_consumer_shared_module_is_a_finding(tmp_path):
     consumer_a = tmp_path / "deployable_a" / "app"
     consumer_b = tmp_path / "deployable_b" / "app"

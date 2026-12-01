@@ -10,10 +10,12 @@ from cara.queues import LeaseHeartbeat
 
 #: Bound on handing back leases before a forced exit; an unreachable cache or
 #: database must never hold the exit hostage (the leases then just lapse).
-RELEASE_BEFORE_EXIT_SECONDS = 5.0
+_RELEASE_BEFORE_EXIT_SECONDS = 5.0
 
 
-def terminate_for_redelivery(*, reason: str, signal_number: int | None = None) -> NoReturn:
+def _terminate_for_redelivery(
+    *, reason: str, signal_number: int | None = None
+) -> NoReturn:
     """Terminate without cleanup so the broker redelivers unacked work.
 
     Reached only once nothing takes new work and the other runs had their
@@ -45,7 +47,7 @@ def terminate_for_redelivery(*, reason: str, signal_number: int | None = None) -
         reason,
         category="cara.queue.delivery",
     )
-    released = LeaseHeartbeat.release_all(timeout_seconds=RELEASE_BEFORE_EXIT_SECONDS)
+    released = LeaseHeartbeat.release_all(timeout_seconds=_RELEASE_BEFORE_EXIT_SECONDS)
     if released:
         Log.warning(
             "Worker forced exit released %s lease(s) held by unfinished jobs",
