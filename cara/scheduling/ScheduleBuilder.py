@@ -201,10 +201,13 @@ class ScheduleBuilder:
         next run from boot time: a daily cron whose minute fell inside a
         deploy does not run that day, and an interval re-anchors to boot (a
         24h interval on a scheduler restarted more often never runs). A
-        catch-up entry remembers its last fire in the cache and, on start,
+        catch-up entry remembers its last run in the cache and, on start,
         runs a missed fire immediately (coalesced to one run) or keeps its
-        remembered cadence. Declare it only on work whose run is idempotent
-        and whose lateness is better than its absence.
+        remembered cadence. A fire a gate refused (the overlap lock, the
+        job's idempotency lease, a throttle) did not run, so it stays owed
+        and is asked again once the refusal clears. Declare it only on work
+        whose run is idempotent and whose lateness is better than its
+        absence.
 
         Must be called BEFORE the terminal ``.interval()`` / ``.daily()`` /
         ``.cron()`` call — those methods dispatch ``options`` immediately.

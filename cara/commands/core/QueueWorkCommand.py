@@ -31,7 +31,12 @@ from cara.observability import MetricsBase as _Metrics
 from cara.observability import start_http_server as _start_metrics
 from cara.queues.delivery import PublicationBacklogProbe
 
-from . import _QueueWorkConfiguration, _QueueWorkLifecycle, _QueueWorkRuntime
+from . import (
+    _ForcedExit,
+    _QueueWorkConfiguration,
+    _QueueWorkLifecycle,
+    _QueueWorkRuntime,
+)
 
 # These live under ``cara.queues``. The package is import-safe WITHOUT the
 # optional 'queue' extra (pika) — ``AMQPDriver`` degrades its pika import to
@@ -146,7 +151,9 @@ class QueueWorkCommand(MakesAutoReload, CommandBase):
         self._consumer_threads: list[threading.Thread] = []
         self._consumer_state_lock = threading.Lock()
         self._active_consumer_slots = 0
-        self._active_job_cancellations = ActiveJobCancellationRegistry()
+        self._active_job_cancellations = ActiveJobCancellationRegistry(
+            stop_worker=self._request_stop
+        )
         self._resource_shutdown_lock = threading.Lock()
         self._worker_resources_shutdown = False
         self._reload_requested = False
@@ -167,7 +174,9 @@ class QueueWorkCommand(MakesAutoReload, CommandBase):
                 # signal is an explicit operator request to stop immediately;
                 # hard process exit is the only safe way to interrupt arbitrary
                 # Python threads, and lets RabbitMQ redeliver every unacked job.
-                if self.shutdown_requested:
+                # A SIGNAL already received, not any stop: a deploy's first
+                # SIGTERM during a stop a run asked for must not skip the drain.
+                if self._shutdown_signal is not None:
                     self._force_terminate_for_redelivery(
                         reason="second shutdown signal",
                         signal_number=signum,
@@ -378,9 +387,8 @@ class QueueWorkCommand(MakesAutoReload, CommandBase):
 
     _drain_consumer_threads = _QueueWorkLifecycle._queue_work_drain_consumer_threads
     _join_threads_until = staticmethod(_QueueWorkLifecycle._queue_work_join_threads_until)
-    _force_terminate_for_redelivery = staticmethod(
-        _QueueWorkLifecycle._queue_work_force_terminate_for_redelivery
-    )
+    _request_stop = _QueueWorkLifecycle._queue_work_request_stop
+    _force_terminate_for_redelivery = staticmethod(_ForcedExit.terminate_for_redelivery)
     _shutdown_drain_seconds = staticmethod(
         _QueueWorkLifecycle._queue_work_shutdown_drain_seconds
     )

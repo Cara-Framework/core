@@ -33,6 +33,7 @@ from typing import Any
 
 import pytest
 
+from cara.queues import JobThrottledException
 from cara.scheduling.drivers.APSchedulerDriver import APSchedulerDriver
 from cara.scheduling.ScheduleBuilder import ScheduleBuilder
 from cara.testing.fakes.CacheFake import CacheFake
@@ -256,7 +257,9 @@ class TestSyncWrapper:
         assert not cache.has("scheduler:lock:job:free")
 
     def test_a_held_slot_skips_without_running(self, cache) -> None:
-        """Laravel semantics: the contended run is skipped, not queued."""
+        """Laravel semantics: the contended run is skipped, not queued. The
+        skip is the refusal every gate raises, so the instrumentation counts
+        it and a catch-up entry keeps the fire owed."""
         ran: list[str] = []
         cache.add("scheduler:lock:job:held", "peer-owner", 60)
 
@@ -264,7 +267,8 @@ class TestSyncWrapper:
             "job:held", lambda: ran.append("hit"), lock_timeout=60
         )
 
-        assert wrapped() is None
+        with pytest.raises(JobThrottledException):
+            wrapped()
         assert ran == []
         assert cache.get("scheduler:lock:job:held") == "peer-owner"
 
@@ -371,7 +375,8 @@ class TestAsyncWrapper:
         cache.add("scheduler:lock:job:async-held", "peer-owner", 60)
         wrapped = self._locked("job:async-held", _callback)
 
-        assert wrapped() is None
+        with pytest.raises(JobThrottledException):
+            wrapped()
         assert ran == []
 
     def test_a_crashed_run_still_releases(self, cache) -> None:

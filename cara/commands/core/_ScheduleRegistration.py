@@ -12,7 +12,7 @@ from cara.broadcasting import drained
 from cara.commands.ProcessReload import import_when_settled
 from cara.configuration import config
 from cara.context import Tenancy
-from cara.exceptions import ConfigurationException
+from cara.exceptions import ConfigurationException, IdempotencyOverlapException
 from cara.facades import Log, Schedule
 from cara.queues import Bus, JobThrottledException
 from cara.queues.middleware import run_through_middleware_async
@@ -174,13 +174,14 @@ def _register_scheduled_dict_job(self, spec: dict[str, Any]) -> dict[str, Any] |
                 lambda: asyncio.run(drained(_run_scoped())),
                 budget_seconds=_budget,
             )
-        except JobThrottledException as refused:
-            # The job's own gate (``WithoutOverlapping`` still held by the
-            # previous tick, a cooldown, a rate limit) refused the fire before
+        except (JobThrottledException, IdempotencyOverlapException) as refused:
+            # The job's own gate (``WithoutOverlapping`` or the idempotency lease
+            # held by another run, a cooldown, a rate limit) refused the fire before
             # its body ran. That is the driver's "skipped" — the previous run
             # is still going — not a failure: the tick row was written
             # ``failed`` and the failure-rate alerts counted it. The refusal
-            # is handed on so the driver counts the fire once, as skipped.
+            # is handed on so the driver counts the fire once, as skipped, and
+            # a catch-up entry keeps it owed and asks again.
             _skip_tick(_identifier, tracker, db_job_id, refused)
             raise
         except BaseException:

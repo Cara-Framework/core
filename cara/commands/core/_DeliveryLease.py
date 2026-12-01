@@ -13,9 +13,11 @@ from cara.queues import LeaseHeartbeat
 class _RunBudget:
     """When the job body started and how long it may run.
 
-    A forced worker exit releases every lease the process still holds
-    (``LeaseHeartbeat.release_all``), and releasing refunds the attempt: a
-    deploy interrupted the run, the job did not fail. A run already past its
+    A forced worker exit (``_ForcedExit``: a shutdown past its drain and
+    cancel budgets, whether a signal or a run past its timeout asked for it)
+    releases every lease the process still holds
+    (``LeaseHeartbeat.release_all``), and releasing refunds the attempt: the
+    exit interrupted the run, the job did not fail. A run already past its
     own timeout is different: the timeout could not stop it, so it hangs, and
     refunding it meant a job that hangs deterministically was never counted
     whenever its hang met a worker stop (five releases, ``attempts`` 0) and

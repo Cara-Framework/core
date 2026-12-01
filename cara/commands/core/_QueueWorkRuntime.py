@@ -53,7 +53,9 @@ def _queue_work_run_worker(self, config: dict[str, Any]) -> None:
 
     self._show_worker_startup_info(queue_names, concurrency)
     self.start_time = time.time()
-    self._active_job_cancellations = ActiveJobCancellationRegistry()
+    self._active_job_cancellations = ActiveJobCancellationRegistry(
+        stop_worker=self._request_stop
+    )
     self._consumer_threads = []
     self._consumer_state_lock = threading.Lock()
     self._active_consumer_slots = 0

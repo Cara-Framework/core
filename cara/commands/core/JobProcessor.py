@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import math
-import os
 import threading
 import time
 
@@ -18,9 +17,14 @@ from cara.queues import (
     DEFAULT_MAX_THROTTLE_ATTEMPTS as _RETRY_DEFAULT_MAX_THROTTLE_ATTEMPTS,
 )
 from cara.queues import DEFAULT_RETRY_BACKOFF_SECONDS as _RETRY_DEFAULT_BACKOFF_SECONDS
-from cara.queues import MAX_AMQP_JOB_PAYLOAD_BYTES, Bus, LeaseHeartbeat
+from cara.queues import (
+    MAX_AMQP_JOB_PAYLOAD_BYTES,
+    Bus,
+    LeaseHeartbeat,
+    default_max_throttle_attempts,
+)
 
-from . import _JobExecution
+from . import _ForcedExit, _JobExecution
 from .ActiveJobCancellationRegistry import ActiveJobCancellationRegistry
 from .DeliverySettlementError import DeliverySettlementError
 
@@ -157,13 +161,16 @@ class JobProcessor:
                 if token is not None:
                     cancellation_registry.unregister(token)
 
-        hard_kill = threading.Timer(
+        overrun_watchdog = threading.Timer(
             float(timeout_seconds) + 5.0,
-            JobProcessor._hard_kill_uncooperative_timeout,
-            kwargs={"timeout_seconds": timeout_seconds},
+            JobProcessor._stop_after_ignored_timeout,
+            kwargs={
+                "timeout_seconds": timeout_seconds,
+                "cancellation_registry": cancellation_registry,
+            },
         )
-        hard_kill.daemon = True
-        hard_kill.start()
+        overrun_watchdog.daemon = True
+        overrun_watchdog.start()
         try:
             # Outside the job's own timeout: the drain has its own bound, and
             # a slow Redis must not turn a finished job into a timed-out one.
@@ -197,18 +204,36 @@ class JobProcessor:
                 f"Job raised SystemExit({stray.code!r}) instead of failing."
             ) from stray
         finally:
-            hard_kill.cancel()
+            overrun_watchdog.cancel()
 
     @staticmethod
-    def _hard_kill_uncooperative_timeout(*, timeout_seconds: float) -> None:
-        """Kill the worker if coroutine cancellation cannot stop the handler."""
-        Log.error(
-            "Queue handler ignored cancellation after its %ss timeout; "
-            "terminating the worker before its DB lease can be recovered.",
-            timeout_seconds,
-            category="cara.queue.delivery",
+    def _stop_after_ignored_timeout(
+        *,
+        timeout_seconds: float,
+        cancellation_registry: ActiveJobCancellationRegistry | None = None,
+    ) -> None:
+        """End the process once a handler outlives its timeout by the grace.
+
+        Cancellation could not stop the handler and Python cannot interrupt
+        its thread, so the process must go — through its worker's own
+        shutdown: intake stops, the other runs finish within the drain
+        budget, and only what is still alive after the cancel grace leaves
+        through ``_ForcedExit`` (leases handed back; only this overrun keeps
+        its attempt). Before 2026-12-01 the timer called ``os._exit`` at once
+        and every bystander kept a spent attempt (three kills: ``crash_loop``);
+        taking the door directly instead released live, uncancelled runs'
+        idempotency leases and let a delivery claimed meanwhile spend its
+        attempt. With no worker owning the run nothing else runs or takes
+        work, so the door is taken at once.
+        """
+        reason = (
+            f"a queue handler ignored cancellation after its {timeout_seconds}s timeout"
         )
-        os._exit(getattr(os, "EX_TEMPFAIL", 75))
+        if cancellation_registry is not None and (
+            cancellation_registry.request_worker_stop(reason)
+        ):
+            return
+        _ForcedExit.terminate_for_redelivery(reason=reason)
 
     # Framework-default retry policy used when the failing job does not
     # declare its own ``max_attempts`` / ``retry_backoff``. SINGLE-SOURCED
@@ -239,6 +264,36 @@ class JobProcessor:
             return 0
 
     @staticmethod
+    def _backoff_schedule(instance):
+        """The job's ``retry_backoff``, or the framework schedule when it
+        declares none that can be indexed."""
+        schedule = getattr(
+            instance, "retry_backoff", JobProcessor.DEFAULT_RETRY_BACKOFF_SECONDS
+        )
+        if not isinstance(schedule, (list, tuple)) or not schedule:
+            return JobProcessor.DEFAULT_RETRY_BACKOFF_SECONDS
+        return schedule
+
+    @staticmethod
+    def _throttle_budget(msg, instance) -> int:
+        """Throttle redeliveries a delivery may spend before it is starved.
+
+        The job's own ``max_throttle_attempts`` when it declares one. A job
+        that declares none gets the framework default stretched to outlast
+        one full run of itself (``default_max_throttle_attempts``): what a
+        throttled delivery waits on is often a run of its own class, the
+        owner of its idempotency lease first of all.
+        """
+        declared = getattr(instance, "max_throttle_attempts", None)
+        if declared:
+            return int(declared)
+        return default_max_throttle_attempts(
+            JobProcessor._envelope_counter(msg, "timeout_seconds"),
+            JobProcessor._backoff_schedule(instance),
+            getattr(instance, "retry_jitter_fraction", None),
+        )
+
+    @staticmethod
     def _should_retry_job(msg, instance, exc: Exception) -> bool:
         """Decide whether a failed message should be republished with a delay.
 
@@ -254,8 +309,8 @@ class JobProcessor:
         writing a delivery row plus a job UPDATE and a broker publish every
         few seconds with no terminal signal to anyone. ``throttle_attempts``
         is the throttle lane's own counter, capped by the job's
-        ``max_throttle_attempts`` (default
-        :data:`DEFAULT_MAX_THROTTLE_ATTEMPTS`), so sustained starvation now
+        ``max_throttle_attempts`` (default:
+        :meth:`_throttle_budget`), so sustained starvation now
         ends in the DLQ where operators can see it.
 
         Pre-fix this read ``msg["attempt"]`` (singular — a key nothing
@@ -279,12 +334,8 @@ class JobProcessor:
             # If the envelope ever stops carrying the counter, this read is
             # permanently 0 and the bound becomes fiction — that hop is pinned
             # in tests/queues/test_signed_json_job_serializer.py.
-            max_throttle_attempts = int(
-                getattr(instance, "max_throttle_attempts", None)
-                or JobProcessor.DEFAULT_MAX_THROTTLE_ATTEMPTS
-            )
             throttle_done = JobProcessor._envelope_counter(msg, "throttle_attempts")
-            return throttle_done + 1 < max_throttle_attempts
+            return throttle_done + 1 < JobProcessor._throttle_budget(msg, instance)
         attempts_done = JobProcessor._envelope_counter(msg, "attempts")
         max_attempts = int(
             getattr(instance, "max_attempts", None) or JobProcessor.DEFAULT_MAX_ATTEMPTS
@@ -364,13 +415,7 @@ class JobProcessor:
         # slot and ran, so whatever starvation preceded it is history.
         next_throttle = throttle_attempts + 1 if is_throttle else 0
 
-        backoff_schedule = getattr(
-            instance,
-            "retry_backoff",
-            JobProcessor.DEFAULT_RETRY_BACKOFF_SECONDS,
-        )
-        if not isinstance(backoff_schedule, (list, tuple)) or not backoff_schedule:
-            backoff_schedule = JobProcessor.DEFAULT_RETRY_BACKOFF_SECONDS
+        backoff_schedule = JobProcessor._backoff_schedule(instance)
         # Both counters advance the SAME schedule — a redelivery is a
         # redelivery, whether it was caused by a fault or by starvation.
         idx = min(attempts_done + throttle_attempts, len(backoff_schedule) - 1)

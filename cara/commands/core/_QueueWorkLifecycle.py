@@ -7,7 +7,6 @@ import builtins
 import contextlib
 import importlib
 import logging
-import os
 import threading
 import time
 from typing import Any
@@ -15,13 +14,8 @@ from typing import Any
 from cara.configuration import config
 from cara.facades import Log, Queue
 from cara.observability import MetricsBase as _Metrics
-from cara.queues import LeaseHeartbeat
 
 _logger = logging.getLogger("cara.queue.worker")
-
-#: Bound on handing back leases before a forced exit; an unreachable cache or
-#: database must never hold the exit hostage (the leases then just lapse).
-_RELEASE_BEFORE_EXIT_SECONDS = 5.0
 
 
 def _queue_work_drain_consumer_threads(self, threads: list[threading.Thread]) -> bool:
@@ -65,6 +59,22 @@ def _queue_work_drain_consumer_threads(self, threads: list[threading.Thread]) ->
     return False
 
 
+def _queue_work_request_stop(self, reason: str) -> None:
+    """A run asks its worker to end (``ActiveJobCancellationRegistry``).
+
+    Only the flag is set here: the slots stop taking deliveries and the main
+    loop runs the same bounded shutdown a signal starts (drain, cancel, then
+    ``_ForcedExit`` for what is still alive), so a stop a run asks for
+    never takes the forced-exit door ahead of the drain.
+    """
+    Log.error(
+        "Queue worker stopping: %s; no new deliveries, draining the others",
+        reason,
+        category="cara.queue.delivery",
+    )
+    self.shutdown_requested = True
+
+
 def _queue_work_join_threads_until(
     threads: list[threading.Thread], deadline: float
 ) -> None:
@@ -73,41 +83,6 @@ def _queue_work_join_threads_until(
         remaining = max(0.0, deadline - time.monotonic())
         with contextlib.suppress(ImportError, RuntimeError, AttributeError, OSError):
             thread.join(timeout=remaining)
-
-
-def _queue_work_force_terminate_for_redelivery(
-    *, reason: str, signal_number: int | None = None
-) -> None:
-    """Terminate without cleanup so the broker redelivers unacked work.
-
-    Running resource hooks or closing pika connections from the main thread
-    would race live consumers and turn shutdown into ordinary job errors.
-    ``os._exit`` deliberately skips those callbacks; the kernel closes the
-    process' sockets and open DB transactions, giving RabbitMQ/DB their
-    native redelivery/rollback semantics.
-
-    The one thing handed back first is every heartbeat lease this process
-    still holds (``LeaseHeartbeat.release_all``, bounded): a job that ignored
-    cancellation would otherwise leave its delivery row ``processing``, its
-    idempotency lease and its concurrency slots held until they lapse. A
-    released delivery row cannot be re-run early: its broker copy stays
-    unacknowledged until this exit closes the connection. A release refunds
-    the run's attempt unless the run had outlived its own timeout: that one
-    hangs, and stays counted (``_DeliveryLease._RunBudget``).
-    """
-    Log.error("Worker forced shutdown: %s; unacked jobs will redeliver", reason)
-    released = LeaseHeartbeat.release_all(timeout_seconds=_RELEASE_BEFORE_EXIT_SECONDS)
-    if released:
-        Log.warning(
-            "Worker forced shutdown released %s lease(s) held by unfinished jobs",
-            released,
-        )
-    exit_code = (
-        128 + int(signal_number)
-        if signal_number is not None
-        else getattr(os, "EX_TEMPFAIL", 75)
-    )
-    os._exit(exit_code)
 
 
 def _queue_work_shutdown_drain_seconds() -> float:

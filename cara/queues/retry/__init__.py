@@ -8,6 +8,8 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "DEFAULT_RETRY_BACKOFF_SECONDS": (".Policy", "DEFAULT_RETRY_BACKOFF_SECONDS"),
     "DEFAULT_RETRY_JITTER_FRACTION": (".Policy", "DEFAULT_RETRY_JITTER_FRACTION"),
     "MakesRetryable": (".MakesRetryable", "MakesRetryable"),
+    "THROTTLE_HOLDER_GRACE_SECONDS": (".Policy", "THROTTLE_HOLDER_GRACE_SECONDS"),
+    "default_max_throttle_attempts": (".Policy", "default_max_throttle_attempts"),
 }
 
 __all__ = [
@@ -16,6 +18,8 @@ __all__ = [
     "DEFAULT_RETRY_BACKOFF_SECONDS",
     "DEFAULT_RETRY_JITTER_FRACTION",
     "MakesRetryable",
+    "THROTTLE_HOLDER_GRACE_SECONDS",
+    "default_max_throttle_attempts",
 ]
 
 _install_lazy_exports(__name__, _LAZY_EXPORTS)

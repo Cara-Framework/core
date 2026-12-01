@@ -31,8 +31,10 @@ run may already hold.
 
 ``release`` (optional) hands the lease back without finishing the run. Only
 :meth:`LeaseHeartbeat.release_all` calls it — the worker's last step before a
-forced exit, for runs that ignored cancellation — so a restart frees the
-lease at once instead of one lease later.
+forced exit (a shutdown past its drain and cancel budgets), for every run the
+exit takes down — so the exit frees the lease at once instead of one lease
+later. It does not stop a run still alive, so the caller lets the runs it can
+finish or cancel do so first.
 
 A LOST LEASE FENCES ITS RUN (:meth:`LeaseHeartbeat.fence_current_task`).
 Once ``renew`` says the lease is another holder's, a second run of the same
@@ -226,8 +228,8 @@ class LeaseHeartbeat:
         """Stop and release every lease this process still holds.
 
         The worker's last step before a forced exit: the runs still holding
-        a lease ignored cancellation and die with the process, so their
-        leases are handed back now instead of lapsing one lease later. Runs
+        a lease die with the process, so their leases are handed back now
+        instead of lapsing one lease later. Runs
         on a helper thread joined against ``timeout_seconds`` so an
         unreachable cache or database can never hold the exit hostage.
         Returns the number of leases released.

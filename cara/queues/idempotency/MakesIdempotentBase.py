@@ -69,9 +69,11 @@ class MakesIdempotentBase(DerivesIdempotencyKey, ClaimsSourceCooldown):
           ``IDEMPOTENCY_NONE_TTL`` for bare-``None`` completions (a
           None is indistinguishable from a claim-miss no-op)
         * Distributed heartbeat lease (``JOB_LOCK_LEASE_SECONDS``, renewed
-          while the run lives) — concurrent duplicate dispatches converge on
-          a single execution, and a dead worker's lease lapses within one
-          lease instead of outliving it by the job's whole timeout
+          while the run lives) — one run per key at a time; a dispatch that
+          meets a live lease is refused (``IdempotencyOverlapException``)
+          and delivered again after it, never answered by the run it
+          overlapped; a dead worker's lease lapses within one lease instead
+          of outliving it by the job's whole timeout
         * Hooks for app-defined lifecycle gating + per-source cooldowns
         * Optional metric emission via subclass hooks
     """
@@ -88,8 +90,8 @@ class MakesIdempotentBase(DerivesIdempotencyKey, ClaimsSourceCooldown):
     #: identity (a re-dispatched job "completed" in 1ms without
     #: reaching the external system). A None result therefore only dedupes
     #: the realistic duplicate-dispatch horizon — double scheduler
-    #: ticks, racing envelopes, AMQP redelivery, the
-    #: ``wait_for_completion`` window — while a re-dispatch driven by a
+    #: ticks, racing envelopes, AMQP redelivery, an overlap's
+    #: redelivery — while a re-dispatch driven by a
     #: real state change (sweep re-queues, operator retries) lands
     #: after expiry and RUNS. Results that carry a payload keep the
     #: full window: a value proves the work happened.
@@ -132,12 +134,6 @@ class MakesIdempotentBase(DerivesIdempotencyKey, ClaimsSourceCooldown):
     #: for scheduled invocations. Overlap is still guarded by the job lock
     #: (and any WithoutOverlapping / cross-process lock the job declares).
     idempotency_cache_results = True
-
-    #: Durable intent jobs opt in when returning another dispatch's cached
-    #: result would strand their own database row. An overlap is surfaced as
-    #: a throttle so the queue redelivers after the current owner releases the
-    #: channel-grain lease; the two callbacks never run concurrently.
-    retry_on_idempotency_overlap = False
 
     #: Cache-key namespace for the result cache (:meth:`_result_key`).
     RESULT_KEY_PREFIX = "job_result:"
@@ -183,8 +179,8 @@ class MakesIdempotentBase(DerivesIdempotencyKey, ClaimsSourceCooldown):
             skipped (cooldown / lifecycle-already-ran).
 
         Raises:
-            IdempotencyOverlapException: When a durable-intent job opted into
-                redelivery and another callback owns the same lease.
+            IdempotencyOverlapException: When another run owns this key's
+                lease; the callback did not run, so the job is put back.
             IdempotencyGateFaultException: When the gate could not ask the
                 cache; the callback did not run, so the job is put back.
         """
@@ -300,8 +296,8 @@ class MakesIdempotentBase(DerivesIdempotencyKey, ClaimsSourceCooldown):
     def _read_completed_result(self) -> tuple[bool, Any]:
         """``(completed, result)`` for this key, in one cache round trip.
 
-        The canonical "did this job already finish" read of the gate and of
-        the waiter. ``completed`` is the entry's existence, so a job that
+        The canonical "did this job already finish" read of the gate.
+        ``completed`` is the entry's existence, so a job that
         returned ``None`` (stored as the sentinel) is a completion, never
         "still running"; ``result`` is the decoded value.
         """
@@ -347,10 +343,6 @@ class MakesIdempotentBase(DerivesIdempotencyKey, ClaimsSourceCooldown):
                 exc,
                 category="idempotency",
             )
-
-    def is_job_locked(self) -> bool:
-        lock_key = self._lock_key()
-        return Cache.has(lock_key)
 
     def acquire_job_lock(self) -> bool:
         """Acquire an owner-fenced exclusive lease atomically, in one round trip.
@@ -455,7 +447,7 @@ class MakesIdempotentBase(DerivesIdempotencyKey, ClaimsSourceCooldown):
     def _emit_cache_op_metric(self, operation: str, outcome: str) -> None:
         """Fire a Prometheus counter for a cache operation. Subclass override."""
 
-    # ── Execution + waiter ─────────────────────────────────────────
+    # ── Execution ──────────────────────────────────────────────────
 
     async def _execute_with_lock(
         self,
@@ -469,28 +461,28 @@ class MakesIdempotentBase(DerivesIdempotencyKey, ClaimsSourceCooldown):
         coming here; the lease winner then reads it once more (see
         :meth:`_completed_while_unleased`).
 
-        Lock-acquisition failure waits for the owner by default. Durable
-        intent jobs instead raise a throttle so their own callback is
-        redelivered after the owner releases the lease.
-        A lost acquire never returns None as if the work ran: the caller (a
-        controller, a listener) would believe the idempotent work happened
-        when no result was produced for this dispatch. It waits on the
-        owner's completion and returns the owner's cached result.
+        A lost acquire is an OVERLAP and never an answer: this dispatch did
+        not run, and nothing here can say the owner's run covers it (the
+        owner may have read before what this dispatch announces, may fail, or
+        may cache nothing). It raises a throttle: the queue delivers it again
+        after the owner and it meets the gate as any later dispatch does.
+        Until 2026-12-01 it waited up to five minutes on the owner, holding
+        its worker slot, and returned ``None`` when the lease went away or the
+        wait ran out, which the worker settled as completed. The cooldown it
+        claimed is handed back by ``wrap_with_idempotency``.
         """
         with self._gate_cannot_ask_cache():
             acquired = self.acquire_job_lock()
         if not acquired:
             Log.debug(
-                "Job already running; waiting: %s",
+                "Job already running; put back behind its owner: %s",
                 self.get_job_identifier(),
                 category="idempotency",
             )
             self._emit_idempotency_metric("locked")
-            if getattr(self, "retry_on_idempotency_overlap", False):
-                raise IdempotencyOverlapException(
-                    f"Idempotency lease is active for {self.get_job_identifier()}"
-                )
-            return await self._wait_without_spending_cooldown()
+            raise IdempotencyOverlapException(
+                f"Idempotency lease is active for {self.get_job_identifier()}"
+            )
 
         if recheck_result:
             completed, cached_result = self._completed_while_unleased()
@@ -512,7 +504,7 @@ class MakesIdempotentBase(DerivesIdempotencyKey, ClaimsSourceCooldown):
             if heartbeat.lost:
                 # Finished without another ``await`` after the loss: the work
                 # is done, but the result is not this lease's to publish — a
-                # waiter or a later dispatch must not be answered by a run
+                # later dispatch must not be answered by a run
                 # that overlapped the key's current owner.
                 Log.warning(
                     "Job finished after losing its idempotency lease; result not "
@@ -577,7 +569,7 @@ class MakesIdempotentBase(DerivesIdempotencyKey, ClaimsSourceCooldown):
 
         Whatever the answer, a run that will not execute gives back what it
         took: the lease (no heartbeat holds it yet), and on a hit the cooldown
-        window its lifecycle hook claimed, as a waiter does. A read fault is
+        window its lifecycle hook claimed. A read fault is
         the gate's (nothing ran), and the caller hands the cooldown back.
         """
         try:
@@ -619,69 +611,6 @@ class MakesIdempotentBase(DerivesIdempotencyKey, ClaimsSourceCooldown):
             renew=_renew,
             release=_release,
         ).start()
-
-    async def _wait_without_spending_cooldown(self) -> Any | None:
-        """Wait on the lease owner; a run that only waited keeps no cooldown.
-
-        The gate claimed this poll's cooldown window before the lease check
-        found another owner. Waiting is not polling: keeping that claim made
-        the next ticks of the poll skip as "cooling down" although nothing
-        was asked of the source (live, 2026-10-30: an orphaned order-poll
-        lease made each waiter hold the 3-minute window, so the next four
-        queued polls skipped). The owner-fenced release hands back only this
-        run's own claim.
-        """
-        try:
-            with self._gate_cannot_ask_cache():
-                return await self.wait_for_completion()
-        finally:
-            self._release_source_cooldown()
-
-    async def wait_for_completion(self) -> Any | None:
-        """Wait for another worker's run to finish; return cached result.
-
-        ``max_wait_time`` / ``check_interval`` are deliberately fixed. The
-        owner's lease is a heartbeat lease, so a dead owner's lapses within
-        ``JOB_LOCK_LEASE_SECONDS`` and the wait ends then. Returns
-        ``None`` on timeout or when the primary finished without
-        caching (graceful early-return); downstream code already
-        treats ``None`` as "retry next cycle".
-        """
-        max_wait_time = 300  # 5 minutes
-        check_interval = 5
-        waited = 0
-
-        while waited < max_wait_time:
-            await asyncio.sleep(check_interval)
-            waited += check_interval
-
-            # Sentinel-aware existence check — see
-            # ``_read_completed_result`` for the rationale: a job that
-            # returns ``None`` must be observable to waiters as
-            # "completed", not "still running".
-            completed, cached_result = self._read_completed_result()
-            if completed:
-                Log.debug(
-                    "Waited job completed: %s",
-                    self.get_job_identifier(),
-                    category="idempotency",
-                )
-                return cached_result
-
-            if not self.is_job_locked():
-                Log.debug(
-                    "Job lock released without cached result: %s",
-                    self.get_job_identifier(),
-                    category="idempotency",
-                )
-                break
-
-        Log.debug(
-            "Timeout waiting for job: %s",
-            self.get_job_identifier(),
-            category="idempotency",
-        )
-        return None
 
 
 __all__ = ["MakesIdempotentBase"]

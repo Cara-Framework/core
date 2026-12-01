@@ -40,9 +40,9 @@ class DerivesIdempotencyKey:
     #:   dispatch) and ``is_cancelled`` (``CancellableJob``);
     #: * the delivery priority the queue driver reads off the instance:
     #:   ``priority`` (``Trackable`` stamps a default) and ``job_priority``;
-    #: * the gate's own switches: ``force``, ``bypass_idempotency_result``,
-    #:   ``retry_on_idempotency_overlap`` and ``idempotency_cache_results``
-    #:   (the scheduler stamps that one on every tick it runs).
+    #: * the gate's own switches: ``force``, ``bypass_idempotency_result`` and
+    #:   ``idempotency_cache_results`` (the scheduler stamps that one on every
+    #:   tick it runs).
     #:
     #: The default scan read all of it as identity until 2026-11-23. Every
     #: queued delivery of a job without ``idempotency_params`` — a duplicate
@@ -64,7 +64,6 @@ class DerivesIdempotencyKey:
             "job_priority",
             "force",
             "bypass_idempotency_result",
-            "retry_on_idempotency_overlap",
             "idempotency_cache_results",
         }
     )

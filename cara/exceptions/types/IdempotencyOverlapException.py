@@ -6,11 +6,14 @@ from .QueueException import QueueException
 
 
 class IdempotencyOverlapException(QueueException):
-    """A durable job must run after the current owner releases its lease.
+    """Another run owns this job's idempotency lease; this dispatch did not run.
 
-    This is a queue throttle, not an execution failure: the callback never
-    ran, so the worker must redeliver without consuming the job's failure
-    budget.
+    The gate's one answer to an overlap. A queue throttle, not an execution
+    failure: the worker redelivers the job after the owner without spending
+    its failure budget and never settles it as done. A scheduled tick is
+    skipped: a catch-up entry is asked again shortly, any other at its next
+    fire; an inline run raises at its caller. Deliberately not a ``JobThrottledException``, which ``Bus``
+    settles as a quiet skip.
     """
 
     is_throttle = True

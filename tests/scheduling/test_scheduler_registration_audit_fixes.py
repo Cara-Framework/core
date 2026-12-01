@@ -26,6 +26,7 @@ from types import ModuleType, SimpleNamespace
 import pytest
 
 from cara.exceptions import InvalidArgumentException
+from cara.queues import JobThrottledException
 from cara.scheduling.drivers import _ScheduleTriggers
 from cara.scheduling.ScheduleBuilder import ScheduleBuilder
 from cara.scheduling.Scheduling import Scheduling
@@ -327,15 +328,19 @@ class TestLockRelease:
         cache.forget(self._KEY)
         cache.add(self._KEY, "peer-owner", 60)
 
-        fire()
+        with pytest.raises(JobThrottledException):
+            fire()
 
         assert ran == [1]
         assert cache.get(self._KEY) == "peer-owner"
 
     def test_a_skipped_fire_is_counted(self, monkeypatch, log, outcomes) -> None:
+        """The lock refuses; the instrumentation counts the refusal once."""
         cache = CacheFake()
         cache.add(self._KEY, "peer-owner", 60)
-        fire = self._locked(monkeypatch, cache, [])
+        fire = driver_module._instrument_scheduled(
+            "sweep", self._locked(monkeypatch, cache, [])
+        )
 
         assert fire() is None
         assert ("sweep", "skipped") in outcomes.seen

@@ -69,12 +69,14 @@ class QueueJobDeliveryStore:
     #: before the row is settled ``dead_lettered`` instead of re-run. This is
     #: deliberately not the job's ``max_attempts``: that budget is spent by
     #: failures the worker lives to route and rides the envelope, across
-    #: retry rows, while ``attempts`` here counts one row's executions. A
-    #: graceful shutdown hands its claim back (:meth:`abandon_execution`), so
-    #: a deploy costs nothing; only a real death counts. Past the ceiling
-    #: ``failed()`` runs, and the hourly dead-letter pass replays the row
-    #: once, which is what gives a row that merely shared a worker with the
-    #: real killer its next chance.
+    #: retry rows, while ``attempts`` here counts one row's executions. Every
+    #: exit the worker chooses (a graceful shutdown, a forced one, the stop a
+    #: handler past its timeout asks for) hands its claims back
+    #: (:meth:`abandon_execution`) with the attempt refunded, so a deploy or
+    #: a bystander of another run's hang costs nothing; only the run past its
+    #: own timeout and a death the worker does not choose (OOM, SIGKILL)
+    #: count. Past the ceiling ``failed()`` runs and the row waits for an
+    #: operator: dead-letter triage never replays a crash loop.
     CRASH_RECLAIM_CEILING = 3
     CRASH_LOOP_REASON = f"crash_loop: worker died in {CRASH_RECLAIM_CEILING} executions"
 

@@ -382,13 +382,19 @@ def _model_discovery_parse_indexes_attribute(self, list_node: ast.List) -> list:
 def _model_discovery_literal_sql(self, node: ast.AST):
     """Resolve a string node to its literal value, or ``_UNRESOLVED``.
 
-    Handles plain constants and f-strings whose interpolations are names of
-    module- or class-level string constants. Implicitly-concatenated string
+    Handles plain constants, a bare name of a module- or class-level string
+    constant, and f-strings whose interpolations are such names. Implicitly-concatenated string
     literals are already merged by the parser; a concatenation that mixes in
     an f-string arrives here as a single ``JoinedStr``.
     """
     if isinstance(node, ast.Constant):
         return node.value if isinstance(node.value, str) else _UNRESOLVED
+
+    # A whole entry's SQL named by a constant (``"up": _REFEREE_TRIGGER``,
+    # imported from a sibling module): the same lookup an f-string uses.
+    if isinstance(node, (ast.Name, ast.Attribute)):
+        resolved = self._resolve_name(node)
+        return resolved if isinstance(resolved, str) else _UNRESOLVED
 
     if isinstance(node, ast.JoinedStr):
         parts: list[str] = []

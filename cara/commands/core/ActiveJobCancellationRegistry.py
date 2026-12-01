@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
+from collections.abc import Callable
 
 _logger = logging.getLogger("cara.queue.worker")
 
@@ -18,12 +19,24 @@ class ActiveJobCancellationRegistry:
     Synchronous handlers are intentionally absent because Python cannot safely
     interrupt a running thread — the worker's bounded hard-exit path handles
     those by letting the broker redeliver their unacknowledged messages.
+
+    It is also a run's one handle on the worker that owns it: ``stop_worker``
+    is that worker's own shutdown request (``request_worker_stop``).
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, stop_worker: Callable[[str], None] | None = None) -> None:
         self._lock = threading.Lock()
         self._tasks: dict[int, tuple[asyncio.AbstractEventLoop, asyncio.Task]] = {}
         self._cancellation_requested = False
+        self._stop_worker = stop_worker
+
+    def request_worker_stop(self, reason: str) -> bool:
+        """Ask the owning worker for its bounded shutdown; False when none owns
+        this registry."""
+        if self._stop_worker is None:
+            return False
+        self._stop_worker(reason)
+        return True
 
     @property
     def cancellation_requested(self) -> bool:

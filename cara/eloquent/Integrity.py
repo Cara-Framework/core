@@ -34,6 +34,8 @@ _logger = logging.getLogger(__name__)
 # (foreign-key, check, not-null) are different bugs and should
 # propagate up rather than being swallowed by a "duplicate" handler.
 _PG_UNIQUE_VIOLATION = "23505"
+# ``exclusion_violation``: an ``EXCLUDE`` constraint refused an overlapping row.
+_PG_EXCLUSION_VIOLATION = "23P01"
 
 # Cap the ``__cause__``/``__context__`` walk so a pathological cyclic
 # chain can never spin. Real driver→ORM wrapping is one or two links deep.
@@ -265,4 +267,22 @@ def _scoped(
     return column is not None and _names_column(columns, column)
 
 
-__all__ = ["is_unique_violation", "sqlstate_of"]
+def is_exclusion_violation(exc: Exception, *, constraint: str | None = None) -> bool:
+    """Return True if ``exc`` is a Postgres exclusion-constraint violation
+    (23P01) — the referee for "no two rows may overlap" rules a unique index
+    cannot state. ``constraint`` scopes the match to a constraint name
+    substring (case-insensitive), as in :func:`is_unique_violation`.
+    SQLite has no exclusion constraints, so it never answers True there."""
+    for candidate in _cause_chain(exc):
+        for attribute in ("pgcode", "sqlstate"):
+            code = getattr(candidate, attribute, None)
+            if code and str(code) == _PG_EXCLUSION_VIOLATION:
+                if constraint is None:
+                    return True
+                diag = getattr(candidate, "diag", None)
+                name = (getattr(diag, "constraint_name", "") or "").lower()
+                return constraint.lower() in name
+    return False
+
+
+__all__ = ["is_exclusion_violation", "is_unique_violation", "sqlstate_of"]

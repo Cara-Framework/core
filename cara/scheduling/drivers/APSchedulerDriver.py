@@ -22,11 +22,11 @@ import threading
 import time as _time
 import uuid as _uuid
 from collections.abc import Callable, Iterable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from cara.broadcasting import drained
-from cara.exceptions import InvalidArgumentException
+from cara.exceptions import IdempotencyOverlapException, InvalidArgumentException
 from cara.facades import Cache as _Cache
 from cara.facades import Log
 from cara.observability import MetricsBase
@@ -34,6 +34,7 @@ from cara.queues import ConcurrencyExceeded, JobThrottledException
 from cara.scheduling.contracts import SchedulingContract
 
 from . import _ScheduleTriggers
+from ._ScheduleCatchUp import _catch_up_run_time, _wrap_catch_up, _zero_owed_series
 
 _logger = logging.getLogger("cara.scheduling")
 
@@ -100,12 +101,11 @@ def _instrument_scheduled(identifier: str, callback: Callable) -> Callable:
             # rules do not double-count it (live 2026-11-01).
             _observe("throttled", _time.time() - start)
             raise
-        except JobThrottledException:
-            # The job's own gate refused the fire before its body ran (the
-            # previous tick still holds the overlap lock, a cooldown, a rate
-            # limit). Nothing ran, so this is the same "skipped" this driver
-            # gives a fire its own overlap lock skips. The registration used
-            # to swallow the refusal and the fire was counted a success.
+        except (JobThrottledException, IdempotencyOverlapException):
+            # A gate refused the fire before its body ran: this driver's
+            # overlap lock, or the job's own (the previous run still holds
+            # the lease, a cooldown, a rate limit). Nothing ran: "skipped".
+            # A catch-up entry has already asked again (``_ScheduleCatchUp``).
             _count_skipped_fire(identifier)
             return None
         except Exception:
@@ -129,8 +129,10 @@ def _wrap_without_overlapping(
     without pulling in a new dependency.
 
     On contention the run is *skipped*, not queued — matching Laravel's
-    ``withoutOverlapping`` semantics — and counted as ``skipped``. The lock
-    TTL caps tail damage if the holder crashes before releasing.
+    ``withoutOverlapping`` semantics: it raises ``JobThrottledException``,
+    the refusal every gate raises, so the instrumentation counts it
+    ``skipped`` and a catch-up entry keeps the fire owed. The lock TTL caps
+    tail damage if the holder crashes before releasing.
 
     OWNER-FENCED: each fire acquires with a UNIQUE ``{pid}:{uuid}`` owner token
     (``add``, atomic SET-NX) and releases with ``forget_if(key, owner)`` (atomic
@@ -190,8 +192,10 @@ def _wrap_without_overlapping(
                 identifier,
                 category="scheduler",
             )
-            _count_skipped_fire(identifier)
-            return None
+            raise JobThrottledException(
+                f"Scheduled job '{identifier}': previous run still in flight",
+                key=lock_key,
+            )
         try:
             return callback(*a, **kw)
         finally:
@@ -228,85 +232,6 @@ def _run_to_completion(identifier: str, callback: Callable) -> Callable:
 
     _awaited.__name__ = getattr(callback, "__name__", f"awaited_{identifier}")
     return _awaited
-
-
-# ── Catch-up memory ───────────────────────────────────────────────────
-
-# Long enough to remember the previous fire of any calendar cadence a
-# schedule can express (yearly crons included); a forgotten stamp only means
-# that one boot cannot catch up.
-_CATCH_UP_MEMORY_SECONDS = 366 * 86400
-
-
-def _last_fire_key(identifier: str) -> str:
-    return f"scheduler:last_fire:{identifier}"
-
-
-def _wrap_catch_up(identifier: str, callback: Callable) -> Callable:
-    """Remember when ``callback`` last fired, outside this process.
-
-    The job store lives in memory, so a restart computes every next run from
-    boot time: a cron fire that fell inside the restart is never run, and an
-    interval re-anchors to boot. The stamp is the fire's START time, written
-    once the run returns or raises — a process killed mid-run leaves the
-    previous stamp, so the next boot runs the interrupted fire again.
-    Catch-up is opt-in because it re-runs work late; entries whose run is
-    idempotent and whose lateness beats absence declare it.
-    """
-
-    def _record(fired_at: float) -> None:
-        try:
-            _Cache.put(_last_fire_key(identifier), fired_at, _CATCH_UP_MEMORY_SECONDS)
-        except Exception:
-            _logger.warning("catch-up stamp failed for %s", identifier, exc_info=True)
-
-    def _sync_remembered(*a, **kw):
-        fired_at = _time.time()
-        try:
-            result = callback(*a, **kw)
-        except Exception:
-            _record(fired_at)
-            raise
-        _record(fired_at)
-        return result
-
-    _sync_remembered.__name__ = getattr(callback, "__name__", f"remembered_{identifier}")
-    return _sync_remembered
-
-
-def _catch_up_run_time(identifier: str, trigger: Any) -> datetime | None:
-    """The first run a restart must honour, from the remembered last fire.
-
-    ``None`` when nothing is remembered (the engine's own next run stands).
-    A fire that fell due while the scheduler was down runs NOW; otherwise
-    the remembered cadence is kept, so an interval does not re-anchor to
-    boot and a scheduler restarted more often than its interval still runs.
-    """
-    try:
-        stamp = _Cache.get(_last_fire_key(identifier))
-    except Exception:
-        _logger.warning("catch-up stamp unreadable for %s", identifier, exc_info=True)
-        return None
-    if stamp is None:
-        return None
-    try:
-        last_fire = datetime.fromtimestamp(float(stamp), tz=UTC)
-    except TypeError, ValueError, OverflowError:
-        return None
-    now = datetime.now(UTC)
-    due = trigger.get_next_fire_time(last_fire, now)
-    if due is None:
-        return None
-    if due <= now:
-        Log.warning(
-            "Scheduled job '%s' missed its %s run while the scheduler was "
-            "down; running it now.",
-            identifier,
-            due.isoformat(),
-            category="scheduler",
-        )
-        return now
-    return due
 
 
 # ── Error listener ────────────────────────────────────────────────────
@@ -413,9 +338,7 @@ class APSchedulerDriver(SchedulingContract):
         logging.getLogger("apscheduler.executors").setLevel(logging.ERROR)
 
     def _create_scheduler(self):
-        from apscheduler.schedulers.background import (
-            BackgroundScheduler,  # local: heavy optional dep
-        )
+        from ._BackgroundEngine import BackgroundEngine  # local: heavy optional dep
 
         kwargs: dict[str, Any] = {}
         for key in ("jobstores", "executors", "job_defaults", "timezone"):
@@ -435,12 +358,13 @@ class APSchedulerDriver(SchedulingContract):
         # fires; past that it is dropped as MISSED and counted by
         # ``_job_missed_listener``. This window does NOT cover downtime: the
         # job store is in memory, so a restart computes next runs from boot
-        # and only ``catch_up`` entries recover a fire that fell inside it.
+        # and only ``catch_up`` entries recover a fire that fell inside it
+        # (or that a gate refused: ``_ScheduleCatchUp``).
         kwargs.setdefault("job_defaults", {})
         kwargs["job_defaults"].setdefault("misfire_grace_time", 300)
         kwargs["job_defaults"].setdefault("coalesce", True)
 
-        scheduler = BackgroundScheduler(**kwargs)
+        scheduler = BackgroundEngine(**kwargs)
 
         # Wire error listener so job failures appear in Cara logs.
         try:
@@ -478,20 +402,21 @@ class APSchedulerDriver(SchedulingContract):
             # Name the entry: a refusal at boot must say which one to fix.
             raise InvalidArgumentException(f"Scheduled job '{identifier}': {e}") from e
         _zero_outcome_series(identifier)
-        instrumented = _instrument_scheduled(
-            identifier, _run_to_completion(identifier, callback)
-        )
-        catch_up = isinstance(options, dict) and bool(options.get("catch_up"))
-        if catch_up:
-            instrumented = _wrap_catch_up(identifier, instrumented)
+        # Inside out: the body; the overlap lock; the catch-up memory, which
+        # must see every refusal (the lock's or the job's own gate) to keep
+        # the fire owed; the instrumentation, which counts each fire once.
+        fire = _run_to_completion(identifier, callback)
         if isinstance(options, dict) and options.get("without_overlapping"):
             # Lock TTL falls back to one day — matches the
             # ``ScheduleBuilder.without_overlapping`` default and prevents a
             # crashed holder from blocking the slot forever.
             lock_timeout = int(options.get("lock_timeout", 86400))
-            instrumented = _wrap_without_overlapping(
-                identifier, instrumented, lock_timeout
-            )
+            fire = _wrap_without_overlapping(identifier, fire, lock_timeout)
+        catch_up = isinstance(options, dict) and bool(options.get("catch_up"))
+        if catch_up:
+            _zero_owed_series(identifier)
+            fire = _wrap_catch_up(identifier, fire, self._ask_again)
+        instrumented = _instrument_scheduled(identifier, fire)
         job_opts = dict(
             options.get("apscheduler_job_options", {})
             if isinstance(options, dict)
@@ -606,6 +531,19 @@ class APSchedulerDriver(SchedulingContract):
         if first_run is None:
             return job_opts
         return {**job_opts, "next_run_time": first_run}
+
+    def _ask_again(self, identifier: str, delay_seconds: float) -> None:
+        """Bring a refused catch-up fire's next run forward to ``delay_seconds``
+        from now. Never later than the entry's own next run, and nothing
+        outside a running engine (``run_all`` has no next run to move).
+
+        Runs on the refused fire's executor thread, so it only hands the
+        move to the engine's thread (``BackgroundEngine.bring_forward``).
+        """
+        if not self.scheduler.running:
+            return
+        retry_at = datetime.now(UTC) + timedelta(seconds=max(delay_seconds, 1.0))
+        self.scheduler.bring_forward(identifier, retry_at)
 
     def run_all(self) -> int:
         """Execute every registered job's callback immediately, once.

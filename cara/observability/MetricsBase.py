@@ -533,6 +533,14 @@ class MetricsBase:
         labelnames=("task",),
         registry=REGISTRY,
     )
+    # 1 while a catch-up entry owes a fire a gate refused (its body did not
+    # run and the scheduler keeps asking again); 0 once a fire runs.
+    scheduled_task_fire_owed = Gauge(
+        metric_name("scheduled_task_fire_owed"),
+        "1 while a catch-up scheduled task owes a refused fire, else 0.",
+        labelnames=("task",),
+        registry=REGISTRY,
+    )
 
     # ─── Health probes ───────────────────────────────────────────────────
     health_probe_duration_seconds = Histogram(

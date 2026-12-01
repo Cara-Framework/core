@@ -24,6 +24,8 @@ from cara.scheduling.drivers.APSchedulerDriver import APSchedulerDriver
 from cara.scheduling.ScheduleBuilder import ScheduleBuilder
 
 driver_module = sys.modules["cara.scheduling.drivers.APSchedulerDriver"]
+# The catch-up memory reads its ``Cache`` binding as a module global there.
+catch_up_module = sys.modules["cara.scheduling.drivers._ScheduleCatchUp"]
 
 _DAY = timedelta(days=1)
 
@@ -78,9 +80,9 @@ def _stamp(ago: timedelta) -> float:
 
 def test_a_fire_that_fell_inside_the_downtime_runs_on_boot(monkeypatch) -> None:
     cache = _MemoryCache({"scheduler:last_fire:close": _stamp(_DAY + timedelta(hours=1))})
-    monkeypatch.setattr(driver_module, "_Cache", cache)
+    monkeypatch.setattr(catch_up_module, "_Cache", cache)
 
-    first_run = driver_module._catch_up_run_time("close", _EveryDay())
+    first_run = catch_up_module._catch_up_run_time("close", _EveryDay())
 
     assert first_run is not None
     assert abs((first_run - datetime.now(UTC)).total_seconds()) < 5
@@ -91,36 +93,42 @@ def test_a_restart_before_the_next_fire_keeps_the_remembered_cadence(
 ) -> None:
     last_fire = _stamp(timedelta(hours=6))
     monkeypatch.setattr(
-        driver_module,
+        catch_up_module,
         "_Cache",
         _MemoryCache({"scheduler:last_fire:finances": last_fire}),
     )
 
-    first_run = driver_module._catch_up_run_time("finances", _EveryDay())
+    first_run = catch_up_module._catch_up_run_time("finances", _EveryDay())
 
     assert first_run == datetime.fromtimestamp(last_fire, tz=UTC) + _DAY
 
 
 def test_nothing_remembered_leaves_the_engine_next_run(monkeypatch) -> None:
-    monkeypatch.setattr(driver_module, "_Cache", _MemoryCache())
+    monkeypatch.setattr(catch_up_module, "_Cache", _MemoryCache())
 
-    assert driver_module._catch_up_run_time("close", _EveryDay()) is None
+    assert catch_up_module._catch_up_run_time("close", _EveryDay()) is None
 
 
 def test_the_stamp_is_the_fire_start_written_after_success_or_failure(
     monkeypatch,
 ) -> None:
     cache = _MemoryCache()
-    monkeypatch.setattr(driver_module, "_Cache", cache)
+    monkeypatch.setattr(catch_up_module, "_Cache", cache)
     before = datetime.now(UTC).timestamp()
+    asked_again: list[tuple[str, float]] = []
 
-    driver_module._wrap_catch_up("close", lambda: None)()
+    def _ask_again(identifier, delay):
+        asked_again.append((identifier, delay))
+
+    catch_up_module._wrap_catch_up("close", lambda: None, _ask_again)()
 
     def _failing():
         raise RuntimeError("provider down")
 
     with pytest.raises(RuntimeError):
-        driver_module._wrap_catch_up("close", _failing)()
+        catch_up_module._wrap_catch_up("close", _failing, _ask_again)()
+
+    assert asked_again == []
 
     assert [key for key, _value, _ttl in cache.puts] == [
         "scheduler:last_fire:close",
@@ -134,7 +142,7 @@ def test_the_stamp_is_the_fire_start_written_after_success_or_failure(
 
 def test_only_catch_up_entries_get_a_remembered_first_run(monkeypatch) -> None:
     monkeypatch.setattr(
-        driver_module,
+        catch_up_module,
         "_Cache",
         _MemoryCache(
             {
@@ -318,14 +326,9 @@ def test_a_restart_rebuilds_executors_from_unmutated_settings(monkeypatch) -> No
         def add_listener(self, *_args):
             return None
 
-    background = ModuleType("apscheduler.schedulers.background")
-    background.BackgroundScheduler = _PoppingScheduler
-    for name, value in (
-        ("apscheduler", ModuleType("apscheduler")),
-        ("apscheduler.schedulers", ModuleType("apscheduler.schedulers")),
-        ("apscheduler.schedulers.background", background),
-    ):
-        monkeypatch.setitem(sys.modules, name, value)
+    engine = ModuleType("cara.scheduling.drivers._BackgroundEngine")
+    engine.BackgroundEngine = _PoppingScheduler
+    monkeypatch.setitem(sys.modules, "cara.scheduling.drivers._BackgroundEngine", engine)
     settings = {"executors": {"probes": {"type": "threadpool", "max_workers": 2}}}
 
     driver = APSchedulerDriver(settings)
