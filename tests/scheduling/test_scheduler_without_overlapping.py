@@ -379,6 +379,41 @@ class TestSyncWrapper:
         assert captured["lease_seconds"] == lock_module.OVERLAP_LEASE_SECONDS
         assert captured["stopped"] is True
 
+    def test_the_last_renewal_lands_the_expiry_at_the_ceiling(
+        self, cache, monkeypatch
+    ) -> None:
+        """A renewal near the end is granted only what is left of
+        ``lock_timeout``: the key never outlives the ceiling by a lease."""
+        clock = [1000.0]
+        monkeypatch.setattr(lock_module._time, "monotonic", lambda: clock[0])
+        ttls: list[int] = []
+        monkeypatch.setattr(
+            cache, "touch_if", lambda _k, _o, ttl: ttls.append(ttl) or True
+        )
+        captured: dict[str, Any] = {}
+
+        class _Heartbeat:
+            def __init__(self, name, *, lease_seconds, renew) -> None:
+                captured["renew"] = renew
+
+            def start(self):
+                return self
+
+            def stop(self) -> None:
+                return None
+
+        monkeypatch.setattr(lock_module, "LeaseHeartbeat", _Heartbeat)
+
+        def _near_the_end() -> None:
+            clock[0] += 600 - 30.5
+            captured["renew"]()
+
+        _wrap_without_overlapping("job:ceiling", _near_the_end, lock_timeout=600)()
+
+        # 30.5 s were left: the expiry lands inside the ceiling, not a
+        # full lease (120 s) past it.
+        assert ttls == [30]
+
     def test_a_renewal_never_extends_a_peers_lock(self, cache, monkeypatch) -> None:
         """Our lock lapsed and a peer took the slot: the renewal is a
         compare-and-touch on our token, so it misses and stops."""

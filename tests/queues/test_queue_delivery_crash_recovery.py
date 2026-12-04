@@ -56,6 +56,7 @@ class _CrashDB:
             "status": "processing",
             "attempts": 1,
             "crash_suspect": False,
+            "ran_alone": False,
             "publish_status": "published",
             "publish_attempts": 0,
             "lease_token": "crashed-worker-lease",
@@ -89,7 +90,7 @@ class _CrashDB:
                         "job_id": self.row["job_id"],
                         "db_job_id": self.row["db_job_id"],
                         "attempts": self.row["attempts"],
-                        "crash_suspect": self.row["crash_suspect"],
+                        "ran_alone": self.row["ran_alone"],
                         "lease_token": self.row["lease_token"],
                         "tracker_status": self.tracker_status,
                     }
@@ -189,6 +190,7 @@ class _CrashDB:
                 {
                     "status": params[0],
                     "crash_suspect": True,
+                    "ran_alone": False,
                     "lease_token": None,
                     "lease_expires_at": None,
                 }
@@ -223,6 +225,7 @@ class _CrashDB:
             self.row["attempts"] += 1
             self.row["lease_token"] = params[1]
             self.row["lease_expires_at"] = params[2]
+            self.row["ran_alone"] = params[3]
             return 1
         raise AssertionError(f"Unexpected STATEMENT: {sql}")
 

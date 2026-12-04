@@ -180,7 +180,8 @@ class ScheduleBuilder:
 
         Args:
             timeout: The longest one run may hold the lock, in seconds
-                (default: 24 hours). Past it the lock is no longer renewed.
+                (default: 24 hours). No renewal reaches past it, so the lock
+                expires at it at the latest.
 
         Example:
             scheduler.command("send:emails").daily().without_overlapping()

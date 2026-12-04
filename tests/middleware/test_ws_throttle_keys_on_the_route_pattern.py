@@ -83,7 +83,7 @@ def test_varying_a_route_parameter_does_not_mint_a_fresh_bucket(
         _handshake(refused)
 
     assert refusal.value.code == 4008
-    refused.close.assert_awaited_once_with(code=4008)
+    refused.close.assert_awaited_once_with(code=4008, reason='{"retry_after":30}')
     assert set(one_bucket_of_two) == {
         "ws:ws_connect:203.0.113.42:/ws/products/@product_id"
     }

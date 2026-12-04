@@ -65,9 +65,11 @@ def _delivery_claim_execution(
     """Atomically validate identity and lease one delivery for execution.
 
     ``isolated`` is the worker's word that it runs nothing beside this
-    delivery. A row whose last execution ended with its worker dead is leased
-    only then; otherwise the answer is ``isolate`` and nothing is leased
-    (``_DeliveryCrashLoop``).
+    delivery (one consumer slot, or the run-isolation gate held exclusive).
+    It is recorded on the lease as ``ran_alone``, which is what a death of
+    this execution is judged by. A row whose last execution ended with its
+    worker dead is leased only when isolated; otherwise the answer is
+    ``isolate`` and nothing is leased (``_DeliveryCrashLoop``).
     """
     digest = SignedJsonJobSerializer.canonical_envelope_sha256(body)
     job_id = str(payload["job_id"])
@@ -96,7 +98,7 @@ def _delivery_claim_execution(
     with database.transaction():
         row = database.select_one(
             f"SELECT job_id, db_job_id, payload_sha256, tenant_mode, "
-            f"tenant_id, status, attempts, crash_suspect, "
+            f"tenant_id, status, attempts, crash_suspect, ran_alone, "
             f"lease_token, lease_expires_at, expires_at, available_at, "
             f"terminal_reason "
             f"FROM {self.table} "
@@ -160,7 +162,7 @@ def _delivery_claim_execution(
             refused_reason = "envelope_expired_before_execution"
             affected = database.statement(
                 f"UPDATE {self.table} SET status = %s, completed_at = %s, "
-                "terminal_reason = %s, lease_token = NULL, "
+                "terminal_reason = %s, lease_token = NULL, ran_alone = FALSE, "
                 "lease_expires_at = NULL, publish_lease_token = NULL, "
                 "publish_lease_expires_at = NULL, updated_at = %s "
                 "WHERE job_id = %s AND status IN (%s, %s)",
@@ -210,14 +212,19 @@ def _delivery_claim_execution(
                 return DeliveryClaim("isolate")
 
         token = uuid.uuid4().hex
+        # ``ran_alone`` is recorded here, at the claim, from the worker's own
+        # word: recovery charges a death to this row exactly when the lease
+        # it read was taken alone, never inferring it from ``crash_suspect``.
         affected = database.statement(
             f"UPDATE {self.table} SET status = %s, attempts = attempts + 1, "
-            "lease_token = %s, lease_expires_at = %s, updated_at = %s "
+            "lease_token = %s, lease_expires_at = %s, ran_alone = %s, "
+            "updated_at = %s "
             "WHERE job_id = %s AND status IN (%s, %s)",
             [
                 self.STATUS_PROCESSING,
                 token,
                 now.add(seconds=lease_seconds),
+                bool(isolated),
                 now,
                 job_id,
                 self.STATUS_PENDING,

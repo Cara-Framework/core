@@ -14,10 +14,13 @@ lease. It used to be taken once for ``lock_timeout`` (a day by default): a
 body that outran it lost its protection mid-run, and a holder that was killed
 (OOM, a restart) kept every later fire refused for the rest of that day.
 
-``lock_timeout`` is now the CEILING of one run's hold: the heartbeat stops
-renewing once the run has held the lock that long, so a wedged body cannot
-keep its entry dark for ever. Past it the lock lapses within one lease and
-the next fire runs beside the wedged one, as it always did at the TTL.
+``lock_timeout`` is now the CEILING of one run's hold, exactly: every
+renewal is granted only what is left of it (``min(lease, held_until - now)``,
+``held_until`` read before the lock is taken), so the key's expiry never
+passes ``lock_timeout`` after the fire took it, and once nothing is left the
+heartbeat stops. A wedged body cannot keep its entry dark for ever: at the
+ceiling the lock lapses and the next fire runs beside the wedged one, as it
+always did at the TTL.
 
 OWNER-FENCED: each fire takes the lock with a unique ``{pid}:{uuid}`` token,
 renews with ``touch_if`` (compare-and-touch) and releases with ``forget_if``
@@ -64,7 +67,9 @@ def _hold(
 ) -> LeaseHeartbeat:
     """Renew ``owner``'s lock until the body ends or ``held_until`` passes.
 
-    A scheduled body is a sync call on an executor thread; nothing can
+    Each renewal is capped at what is left before ``held_until`` (whole
+    seconds, rounded down), so the last one lands the expiry at the ceiling,
+    never a full lease past it. A scheduled body is a sync call on an executor thread; nothing can
     interrupt it, so a lost lock is logged (``LeaseHeartbeat`` does) and the
     run goes on, as an overrun past the old TTL did. No ``release`` is
     registered: the scheduler has no forced-exit door, and the ``finally``
@@ -72,7 +77,8 @@ def _hold(
     """
 
     def _renew() -> bool:
-        if _time.monotonic() >= held_until:
+        remaining = int(held_until - _time.monotonic())
+        if remaining < 1:
             Log.warning(
                 "Scheduled job '%s' has held its overlap lock for its whole "
                 "lock_timeout; the lock is no longer renewed.",
@@ -80,7 +86,7 @@ def _hold(
                 category="scheduler",
             )
             return False
-        return bool(_Cache.touch_if(lock_key, owner, lease_seconds))
+        return bool(_Cache.touch_if(lock_key, owner, min(lease_seconds, remaining)))
 
     return LeaseHeartbeat(
         f"scheduler_overlap:{identifier}",
@@ -138,6 +144,8 @@ def _wrap_without_overlapping(
     def _sync_locked(*a, **kw):
         _release_leftovers()
         owner = _new_owner()
+        # Read before the take, so no expiry the run sets can pass it.
+        held_until = _time.monotonic() + max(1, int(lock_timeout))
         if not _Cache.add(lock_key, owner, lease_seconds):
             Log.info(
                 "Scheduled job '%s' skipped — previous run still in flight.",
@@ -148,13 +156,7 @@ def _wrap_without_overlapping(
                 f"Scheduled job '{identifier}': previous run still in flight",
                 key=lock_key,
             )
-        heartbeat = _hold(
-            identifier,
-            lock_key,
-            owner,
-            lease_seconds,
-            _time.monotonic() + max(1, int(lock_timeout)),
-        )
+        heartbeat = _hold(identifier, lock_key, owner, lease_seconds, held_until)
         try:
             return callback(*a, **kw)
         finally:

@@ -47,6 +47,7 @@ class QueueJobDelivery(Model):
         "tenant_id": "integer",
         "attempts": "integer",
         "crash_suspect": "bool",
+        "ran_alone": "bool",
         "post_hooks_attempts": "integer",
         "publish_attempts": "integer",
         "lease_expires_at": "datetime",
@@ -85,6 +86,13 @@ class QueueJobDelivery(Model):
                 # SIGKILL): from then on it is claimed only by a worker that
                 # runs nothing beside it, so its next death is its own.
                 field.boolean("crash_suspect").default(False),
+                # The current lease was taken by a worker running nothing
+                # beside it (one consumer slot, or a multi-slot worker holding
+                # its run-isolation gate), recorded AT THE CLAIM: recovery
+                # charges a death to this row exactly when this is true.
+                # Every statement that ends a lease clears it, so it is true
+                # only while a lease taken alone is held.
+                field.boolean("ran_alone").default(False),
                 field.string("lease_token", 64).nullable(),
                 field.datetime("lease_expires_at").nullable(),
                 field.datetime("completed_at").nullable(),

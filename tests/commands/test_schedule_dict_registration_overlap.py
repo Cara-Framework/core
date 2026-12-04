@@ -130,19 +130,19 @@ class TestOverlapFlagPropagates:
         assert options.get("without_overlapping") is True
 
     def test_default_lock_timeout_is_one_day(self, register) -> None:
-        """Mirrors the driver's own fallback, so a crashed holder cannot
-        wedge the slot forever."""
+        """Mirrors the driver's own fallback: the ceiling of one run's hold,
+        so a wedged body cannot keep its entry dark for ever."""
         options = register({"without_overlapping": True})
         assert options.get("lock_timeout") == 86400
 
     def test_operator_lock_timeout_is_honoured(self, register) -> None:
-        """A 30-second entry wants a far tighter TTL than a day."""
+        """A 30-second entry wants a far tighter ceiling than a day."""
         options = register({"without_overlapping": True, "lock_timeout": 120})
         assert options.get("lock_timeout") == 120
 
     def test_string_lock_timeout_is_coerced(self, register) -> None:
-        """Config is hand-written; ``"120"`` must not reach the cache TTL
-        as a string, where the driver would hand it straight to Redis."""
+        """Config is hand-written; ``"120"`` must not reach the lock's
+        lease arithmetic as a string."""
         options = register({"without_overlapping": True, "lock_timeout": "120"})
         assert options.get("lock_timeout") == 120
 

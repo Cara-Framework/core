@@ -179,7 +179,7 @@ def _delivery_settle(
     # refill the slot at this commit, in one statement (``_relay_wake_sql``).
     settled = database.select_one(
         f"WITH settled AS (UPDATE {self.table} SET status = %s, completed_at = %s, "
-        "terminal_reason = %s, lease_token = NULL, "
+        "terminal_reason = %s, lease_token = NULL, ran_alone = FALSE, "
         "lease_expires_at = NULL, post_hooks_completed_at = "
         "COALESCE(post_hooks_completed_at, %s), updated_at = %s "
         "WHERE job_id = %s AND status = %s AND lease_token = %s "
@@ -260,7 +260,8 @@ def _delivery_expire_due(self, batch_size: int = 5000) -> int:
             affected = database.statement(
                 f"UPDATE {self.table} SET status = %s, "
                 "completed_at = %s, terminal_reason = %s, "
-                "lease_token = NULL, lease_expires_at = NULL, "
+                "lease_token = NULL, ran_alone = FALSE, "
+                "lease_expires_at = NULL, "
                 "publish_status = CASE WHEN published_at IS NOT NULL "
                 "THEN %s ELSE %s END, "
                 "publish_lease_token = NULL, "
@@ -334,7 +335,7 @@ def _delivery_recover_stale_executions(
         rows = (
             database.select(
                 f"SELECT delivery.job_id, delivery.db_job_id, delivery.attempts, "
-                "delivery.crash_suspect, "
+                "delivery.ran_alone, "
                 "delivery.lease_token, tracked.status AS tracker_status "
                 f"FROM {self.table} AS delivery "
                 "JOIN job AS tracked ON tracked.id = delivery.db_job_id "
@@ -358,9 +359,9 @@ def _delivery_recover_stale_executions(
             db_job_id = int(self._row_value(row, "db_job_id"))
             lease_token = str(self._row_value(row, "lease_token") or "")
             tracker_status = str(self._row_value(row, "tracker_status"))
-            # A suspect is only ever claimed by a worker running nothing
-            # beside it, so the execution that just lapsed ran alone.
-            ran_alone = bool(self._row_value(row, "crash_suspect"))
+            # Recorded by the claim that took the lapsed lease: the worker's
+            # own word that it ran nothing beside this row.
+            ran_alone = bool(self._row_value(row, "ran_alone"))
 
             if tracker_status in {"completed", "success"}:
                 target_status = self.STATUS_COMPLETED
@@ -437,7 +438,7 @@ def _delivery_recover_stale_executions(
 
             affected = database.statement(
                 f"UPDATE {self.table} SET status = %s, completed_at = %s, "
-                "terminal_reason = %s, lease_token = NULL, "
+                "terminal_reason = %s, lease_token = NULL, ran_alone = FALSE, "
                 "lease_expires_at = NULL, publish_lease_token = NULL, "
                 "publish_lease_expires_at = NULL, post_hooks_completed_at = "
                 "COALESCE(post_hooks_completed_at, %s), updated_at = %s "

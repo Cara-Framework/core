@@ -302,6 +302,11 @@ class TreeField:
             spec["prefix"] = self.prefix
         if self.source:
             spec["source"] = self.source
+        if self.kind == KIND_TEXT:
+            # The cap ``validate_values`` enforces, published so the value
+            # editor stops typing at it instead of sending a value the server
+            # refuses (which invalidates the whole filter tree).
+            spec["max_length"] = self.max_length
         if self.kind == KIND_NUMBER:
             spec["integer"] = self.integer
             if self.min_value is not None:

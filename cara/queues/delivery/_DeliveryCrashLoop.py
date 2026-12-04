@@ -5,12 +5,22 @@ death it did not choose (the kernel's OOM killer, SIGKILL, a lost host) ends
 all of them with nothing to say which one caused it. Charging every row meant
 three such deaths dead-lettered a bystander as a crash loop, which nothing
 replays. So the death of a SHARED execution is charged to nobody: each row
-gets its attempt back and is marked ``crash_suspect``. A suspect is only ever
-claimed by a worker that runs nothing beside it (``claim_execution`` answers
-``isolate`` until the worker holds its run-isolation gate), so the next death
-of that row has one possible cause and is charged to it. A bystander finishes
-its isolated run and is done; the row that kills its worker does so alone
-until it reaches the ceiling, taking no other row with it.
+gets its attempt back and is marked ``crash_suspect``. A suspect whose
+tracker is still open is leased only isolated (``claim_execution`` answers
+``isolate`` until the worker holds its run-isolation gate), so its next death
+has one possible cause. A bystander finishes its isolated run and is done;
+the row that kills its worker does so alone until it reaches the ceiling,
+taking no other row with it.
+
+THE CHARGE IS DECIDED BY THE CLAIM'S RECORD, never inferred from
+``crash_suspect``: the lease carries ``ran_alone``, the worker's own word
+that it ran nothing beside the row (a one-slot worker always; a multi-slot
+worker holding its gate exclusive). A death is charged exactly when the dead
+lease's ``ran_alone`` is true. So a first death in a one-slot worker is
+charged, and a suspect leased beside others (its tracker already finished,
+nothing to isolate) is refunded like any shared execution. ``ran_alone`` is
+true only while a lease taken alone is held: every statement that ends a
+lease clears it, and the next claim records its own.
 
 A run past its own timeout is charged without any of this
 (``abandon_execution(refund_attempt=False)``): its cause is already known.
@@ -44,11 +54,11 @@ def _delivery_return_after_worker_death(
 
     The one place a death the worker did not choose is accounted for, shared
     by stale-lease recovery and a broker copy reclaiming a lapsed row. Both
-    hold the row locked and pass ``ran_alone``, the ``crash_suspect`` they
-    read: the dead execution was isolated exactly when the row was already a
-    suspect (a suspect is never claimed otherwise), and only then keeps its
-    attempt. A shared execution's attempt is refunded and the row becomes a
-    suspect.
+    hold the row locked and pass ``ran_alone``, the column the dead lease
+    was claimed with: only an execution that ran alone keeps its attempt. A
+    shared execution's attempt is refunded and the row becomes a suspect.
+    ``ran_alone`` is cleared with the lease here as in every other statement
+    that ends one; the next claim records its own.
 
     ``holds`` is the caller's SQL proof that the lease it read is still the
     row's (``holds_params`` bound in order); ``False`` means another holder
@@ -67,8 +77,8 @@ def _delivery_return_after_worker_death(
     refund = "" if ran_alone else "attempts = GREATEST(attempts - 1, 0), "
     affected = database.statement(
         f"UPDATE {self.table} SET status = %s, {outbox}{refund}"
-        "crash_suspect = TRUE, lease_token = NULL, lease_expires_at = NULL, "
-        f"updated_at = %s WHERE job_id = %s AND status = %s AND {holds}",
+        "crash_suspect = TRUE, ran_alone = FALSE, lease_token = NULL, "
+        f"lease_expires_at = NULL, updated_at = %s WHERE job_id = %s AND status = %s AND {holds}",
         [
             self.STATUS_PENDING,
             *outbox_params,
@@ -113,7 +123,7 @@ def _delivery_account_dead_execution(
     caller holds its broker copy), its tracker reset, and ``None`` lets the
     claim go on.
     """
-    ran_alone = bool(self._row_value(row, "crash_suspect"))
+    ran_alone = bool(self._row_value(row, "ran_alone"))
     holds = "(lease_expires_at IS NULL OR lease_expires_at <= %s)"
     if (
         ran_alone
@@ -173,7 +183,7 @@ def _delivery_settle_crash_loop(
     """
     affected = database.statement(
         f"UPDATE {self.table} SET status = %s, completed_at = %s, "
-        "terminal_reason = %s, lease_token = NULL, "
+        "terminal_reason = %s, lease_token = NULL, ran_alone = FALSE, "
         "lease_expires_at = NULL, publish_lease_token = NULL, "
         "publish_lease_expires_at = NULL, updated_at = %s "
         f"WHERE job_id = %s AND status = %s AND {holds}",

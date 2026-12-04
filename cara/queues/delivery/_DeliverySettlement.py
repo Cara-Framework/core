@@ -161,6 +161,7 @@ def _delivery_abandon_execution(self, job_id: str, lease_token: str) -> None:
     now = pendulum.now("UTC")
     affected = self._db().statement(
         f"UPDATE {self.table} SET status = %s, lease_token = NULL, "
+        "ran_alone = FALSE, "
         "lease_expires_at = NULL, publish_status = %s, publish_retry_at = %s, "
         "published_at = NULL, publish_lease_token = NULL, "
         "publish_lease_expires_at = NULL, updated_at = %s "

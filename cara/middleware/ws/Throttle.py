@@ -40,11 +40,19 @@ The implementation mirrors ``ThrottleRequests`` for parity:
     1008 (policy violation) so clients can branch on "throttled"
     cleanly. The browser surfaces it as a standard close event so
     the consumer's reconnect-backoff kicks in without an error path.
+  * A refusal says WHEN to come back, as the HTTP 429 does: the close
+    reason is the JSON ``{"retry_after": <whole seconds>}`` from the
+    bucket's own decision (a few bytes, well inside the 123-byte limit
+    on a close reason). A client that knocked again sooner would be
+    refused and spend the very bucket it is waiting on. An unmetered
+    refusal (the limiter's cache is down) has no such answer and sends
+    no reason; the client keeps its own backoff.
 """
 
 from __future__ import annotations
 
 import contextlib
+import json
 from collections.abc import Callable
 from typing import Any
 
@@ -90,10 +98,7 @@ class Throttle(Middleware):
                 e,
                 category="cara.websocket",
             )
-            with contextlib.suppress(
-                OSError, RuntimeError, AttributeError, ConnectionError
-            ):
-                await socket.close(code=_RATE_LIMIT_CLOSE_CODE)
+            await self._refuse(socket, retry_after=None)
             raise WebSocketException(
                 "WebSocket rate limiter temporarily unavailable",
                 _RATE_LIMIT_CLOSE_CODE,
@@ -108,16 +113,28 @@ class Throttle(Middleware):
                 count,
                 category="cara.websocket",
             )
-            with contextlib.suppress(
-                OSError, RuntimeError, AttributeError, ConnectionError
-            ):
-                await socket.close(code=_RATE_LIMIT_CLOSE_CODE)
+            await self._refuse(socket, retry_after=decision.retry_after)
             raise WebSocketException(
                 f"WebSocket connect rate exceeded (>{count} per {window}s)",
                 _RATE_LIMIT_CLOSE_CODE,
             )
 
         return await next_fn(socket)
+
+    @staticmethod
+    async def _refuse(socket: Socket, *, retry_after: int | None) -> None:
+        """Close the handshake with 4008, naming when to come back.
+
+        ``retry_after`` (whole seconds, at least 1) rides the close reason as
+        ``{"retry_after": n}``; ``None`` — nothing measured — sends no reason.
+        """
+        reason = ""
+        if retry_after is not None:
+            reason = json.dumps(
+                {"retry_after": max(1, int(retry_after))}, separators=(",", ":")
+            )
+        with contextlib.suppress(OSError, RuntimeError, AttributeError, ConnectionError):
+            await socket.close(code=_RATE_LIMIT_CLOSE_CODE, reason=reason)
 
     def _limits(self) -> tuple[int, int]:
         """Read per-named-throttle limit + window from config.

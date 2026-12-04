@@ -99,7 +99,8 @@ def test_a_refused_handshake_is_closed_with_4008_before_the_route_runs(
         _run(_throttle(), socket, next_fn)
 
     assert refusal.value.code == 4008
-    socket.close.assert_awaited_once_with(code=4008)
+    # The refusal names when to come back, as the HTTP 429 does.
+    socket.close.assert_awaited_once_with(code=4008, reason='{"retry_after":12}')
     next_fn.assert_not_awaited()
 
 
@@ -117,7 +118,8 @@ def test_an_unmetered_handshake_is_closed_rather_than_let_through(
         _run(_throttle(), socket, next_fn)
 
     assert refusal.value.code == 4008
-    socket.close.assert_awaited_once_with(code=4008)
+    # Nothing was measured, so no wait is promised: the client keeps its backoff.
+    socket.close.assert_awaited_once_with(code=4008, reason="")
     next_fn.assert_not_awaited()
 
 
