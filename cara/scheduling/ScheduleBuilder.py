@@ -174,8 +174,13 @@ class ScheduleBuilder:
         scheduler. If a previous execution is still running when the trigger
         fires, the current execution is skipped.
 
+        The lock is a short lease the running process renews (see
+        ``drivers/_OverlapLock``): a run of any length keeps it, and a
+        process that is killed mid-run frees the entry within two minutes.
+
         Args:
-            timeout: Lock timeout in seconds (default: 24 hours)
+            timeout: The longest one run may hold the lock, in seconds
+                (default: 24 hours). Past it the lock is no longer renewed.
 
         Example:
             scheduler.command("send:emails").daily().without_overlapping()

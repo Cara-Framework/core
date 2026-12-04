@@ -54,6 +54,8 @@ class _CrashDB:
             "queue": "sync",
             "priority": "default",
             "status": "processing",
+            "attempts": 1,
+            "crash_suspect": False,
             "publish_status": "published",
             "publish_attempts": 0,
             "lease_token": "crashed-worker-lease",
@@ -86,6 +88,8 @@ class _CrashDB:
                     {
                         "job_id": self.row["job_id"],
                         "db_job_id": self.row["db_job_id"],
+                        "attempts": self.row["attempts"],
+                        "crash_suspect": self.row["crash_suspect"],
                         "lease_token": self.row["lease_token"],
                         "tracker_status": self.tracker_status,
                     }
@@ -149,6 +153,8 @@ class _CrashDB:
             return None
         if "WHERE job_id = %s FOR UPDATE" in sql:
             return dict(self.row)
+        if sql.startswith("SELECT status FROM job WHERE id = %s"):
+            return {"status": self.tracker_status}
         if sql.startswith("SELECT publish_status, published_at FROM queue_job_delivery"):
             return {
                 "publish_status": self.row["publish_status"],
@@ -170,6 +176,24 @@ class _CrashDB:
                 self.row["publish_retry_at"] = params[1]
                 self.row["published_at"] = None
             return int(unclaimed)
+        if "crash_suspect = TRUE" in sql:
+            # A dead execution is accounted for (``_DeliveryCrashLoop``): the
+            # row is pending again, a suspect, refunded unless it ran alone,
+            # and back in the outbox only when the statement says so.
+            if "attempts = GREATEST(attempts - 1, 0)" in sql:
+                self.row["attempts"] = max(self.row["attempts"] - 1, 0)
+            if "publish_status = %s" in sql:
+                self.row["publish_status"] = params[1]
+                self.row["published_at"] = None
+            self.row.update(
+                {
+                    "status": params[0],
+                    "crash_suspect": True,
+                    "lease_token": None,
+                    "lease_expires_at": None,
+                }
+            )
+            return 1
         if "SET status = %s, publish_status = %s" in sql:
             self.row.update(
                 {
@@ -196,6 +220,7 @@ class _CrashDB:
             return 1
         if "SET status = %s, attempts = attempts + 1" in sql:
             self.row["status"] = params[0]
+            self.row["attempts"] += 1
             self.row["lease_token"] = params[1]
             self.row["lease_expires_at"] = params[2]
             return 1
@@ -357,9 +382,17 @@ def test_stale_worker_lease_returns_to_outbox_and_republishes_same_envelope():
     assert db.row["publish_status"] == "published"
     assert driver.published == [(body, payload)]
 
-    first = store.claim_execution(body=body, payload=payload)
-    duplicate = store.claim_execution(body=body, payload=payload)
+    # The dead execution shared its worker, so it is charged to nobody: the
+    # attempt is refunded and the row is a suspect, leased only to a worker
+    # that runs nothing beside it.
+    assert db.row["attempts"] == 0
+    assert db.row["crash_suspect"] is True
 
+    beside_others = store.claim_execution(body=body, payload=payload)
+    first = store.claim_execution(body=body, payload=payload, isolated=True)
+    duplicate = store.claim_execution(body=body, payload=payload, isolated=True)
+
+    assert beside_others.outcome == "isolate"
     assert first.outcome == "claimed"
     assert duplicate.outcome == "live_lease"
 

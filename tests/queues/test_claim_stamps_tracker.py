@@ -96,7 +96,20 @@ def test_a_reclaimed_row_leaves_a_finished_tracker_finished():
 
 
 def test_a_reclaimed_row_whose_body_never_finished_is_processing_again():
-    db, claim = _claim("processing", tracker_status="pending")
+    # The body never finished, so its worker died under it. That death is
+    # charged to nobody (the run shared the worker): the claim hands the row
+    # back as a suspect, and a worker running nothing beside it takes it.
+    body, payload = _envelope()
+    db = _TrackedDB(body, payload, tracker_status="pending")
+    store = _store(db, _PublishingDriver())
 
-    assert claim.reclaimed
+    beside_others = store.claim_execution(body=body, payload=payload)
+
+    assert beside_others.outcome == "isolate"
+    assert (db.row["status"], db.row["crash_suspect"]) == ("pending", True)
+    assert db.tracker_status == "pending"
+
+    alone = store.claim_execution(body=body, payload=payload, isolated=True)
+
+    assert alone.outcome == "claimed" and not alone.reclaimed
     assert db.tracker_status == "processing"

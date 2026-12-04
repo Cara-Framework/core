@@ -334,6 +334,7 @@ def _delivery_recover_stale_executions(
         rows = (
             database.select(
                 f"SELECT delivery.job_id, delivery.db_job_id, delivery.attempts, "
+                "delivery.crash_suspect, "
                 "delivery.lease_token, tracked.status AS tracker_status "
                 f"FROM {self.table} AS delivery "
                 "JOIN job AS tracked ON tracked.id = delivery.db_job_id "
@@ -357,6 +358,9 @@ def _delivery_recover_stale_executions(
             db_job_id = int(self._row_value(row, "db_job_id"))
             lease_token = str(self._row_value(row, "lease_token") or "")
             tracker_status = str(self._row_value(row, "tracker_status"))
+            # A suspect is only ever claimed by a worker running nothing
+            # beside it, so the execution that just lapsed ran alone.
+            ran_alone = bool(self._row_value(row, "crash_suspect"))
 
             if tracker_status in {"completed", "success"}:
                 target_status = self.STATUS_COMPLETED
@@ -366,10 +370,12 @@ def _delivery_recover_stale_executions(
                 reason = "tracker_failure_recovered_after_worker_crash"
             elif (
                 tracker_status in {"pending", "processing", "retrying"}
+                and ran_alone
                 and int(self._row_value(row, "attempts") or 0)
                 >= self.CRASH_RECLAIM_CEILING
             ):
-                # The worker died in every execution this row has had.
+                # The worker died in every execution charged to this row,
+                # this one included: it ran alone (``_DeliveryCrashLoop``).
                 if not self._settle_crash_loop(
                     database,
                     job_id,
@@ -384,27 +390,15 @@ def _delivery_recover_stale_executions(
                 result["reconciled"] += 1
                 continue
             elif tracker_status in {"pending", "processing", "retrying"}:
-                affected = database.statement(
-                    f"UPDATE {self.table} SET status = %s, "
-                    "publish_status = %s, publish_retry_at = %s, "
-                    "published_at = NULL, lease_token = NULL, "
-                    "lease_expires_at = NULL, publish_lease_token = NULL, "
-                    "publish_lease_expires_at = NULL, "
-                    "last_publish_error = NULL, updated_at = %s "
-                    "WHERE job_id = %s AND status = %s "
-                    "AND lease_token = %s AND lease_expires_at <= %s",
-                    [
-                        self.STATUS_PENDING,
-                        self.PUBLISH_PENDING,
-                        now,
-                        now,
-                        job_id,
-                        self.STATUS_PROCESSING,
-                        lease_token,
-                        now,
-                    ],
-                )
-                if not self._affected(affected):
+                if not self._return_after_worker_death(
+                    database,
+                    job_id,
+                    now,
+                    ran_alone=ran_alone,
+                    holds="lease_token = %s AND lease_expires_at <= %s",
+                    holds_params=[lease_token, now],
+                    republish=True,
+                ):
                     raise DeliveryLeaseLost(
                         f"Queue delivery {job_id} lost its stale execution "
                         "recovery lease."

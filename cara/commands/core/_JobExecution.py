@@ -29,6 +29,11 @@ except ImportError, RuntimeError:  # pragma: no cover
 
 JobProcessor: type[Any] | None = None
 
+#: What ``_process_message`` answers when the ledger will only lease the
+#: delivery to a worker running nothing beside it: nothing was claimed or
+#: acknowledged, and ``_IsolatedExecution`` calls again holding the gate.
+_RUN_ALONE: Any = object()
+
 
 def _report_job_failure(job_error: BaseException, routed: str | None) -> None:
     """Log and capture a failed attempt by what the router decided for it.
@@ -118,8 +123,13 @@ def _process_message(
     body,
     queue_name: str | None = None,
     cancellation_registry: ActiveJobCancellationRegistry | None = None,
+    *,
+    isolated: bool = False,
 ) -> bool:
     """Process a single queue message and return success status.
+
+    ``isolated`` says the caller holds the process's run-isolation gate
+    exclusive: no other delivery runs in this process until this returns.
 
     ``queue_name`` is the queue the worker dequeued from. Used as
     the highest-fidelity label for Prometheus metrics — otherwise
@@ -211,6 +221,7 @@ def _process_message(
             claim = delivery_store.claim_execution(
                 body=body,
                 payload=verified_payload,
+                isolated=isolated,
             )
         except DeliverySettlementError:
             raise
@@ -221,6 +232,9 @@ def _process_message(
             # ``published`` and holds its queue's broker window, so leave
             # the delivery unacknowledged and reconnect.
             raise DeliverySettlementError("Queue delivery claim is unavailable.") from exc
+        if claim.outcome == "isolate":
+            # A crash suspect: leased only to a worker running nothing else.
+            return _RUN_ALONE
         if claim.outcome == "retry_scheduled":
             retry_db_job_id = verified_payload.get("db_job_id")
             if tracker is None or retry_db_job_id is None:

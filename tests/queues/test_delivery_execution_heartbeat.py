@@ -186,7 +186,7 @@ class _DeliveryStore:
         self.events: list[str] = []
         self.renewals: list[str] = []
 
-    def claim_execution(self, *, body, payload):
+    def claim_execution(self, *, body, payload, isolated=False):
         self.events.append("claim")
         return DeliveryClaim(
             "claimed",

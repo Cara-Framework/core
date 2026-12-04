@@ -46,6 +46,7 @@ class QueueJobDelivery(Model):
         "signed_envelope": "json",
         "tenant_id": "integer",
         "attempts": "integer",
+        "crash_suspect": "bool",
         "post_hooks_attempts": "integer",
         "publish_attempts": "integer",
         "lease_expires_at": "datetime",
@@ -80,6 +81,10 @@ class QueueJobDelivery(Model):
                 field.string("priority", 16),
                 field.string("status", 24).default("pending"),
                 field.integer("attempts").default(0),
+                # An execution of this row ended with its worker dead (OOM,
+                # SIGKILL): from then on it is claimed only by a worker that
+                # runs nothing beside it, so its next death is its own.
+                field.boolean("crash_suspect").default(False),
                 field.string("lease_token", 64).nullable(),
                 field.datetime("lease_expires_at").nullable(),
                 field.datetime("completed_at").nullable(),

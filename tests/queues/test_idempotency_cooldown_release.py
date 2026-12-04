@@ -126,10 +126,9 @@ def test_the_release_is_owner_fenced(cache):
 
 def test_a_lease_throttle_hands_the_cooldown_back_with_the_envelope(cache):
     """An overlap redelivers the SAME envelope once the owner releases its
-    lease (every job, since 2026-12-01: there is no opt-in any more);
+    lease (every job: the gate has no opt-in);
     without the release that redelivery would meet its own cooldown and be
     settled as done without ever running."""
-    assert not hasattr(_PullOrders, "retry_on_idempotency_overlap")
     owner = _PullOrders()
     owner._idempotency_key = owner.generate_idempotency_key()
     assert owner.acquire_job_lock() is True

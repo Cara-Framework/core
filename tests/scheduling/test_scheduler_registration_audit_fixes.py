@@ -33,6 +33,7 @@ from cara.scheduling.Scheduling import Scheduling
 from cara.testing.fakes.CacheFake import CacheFake
 
 driver_module = importlib.import_module("cara.scheduling.drivers.APSchedulerDriver")
+lock_module = importlib.import_module("cara.scheduling.drivers._OverlapLock")
 
 
 class _Trigger:
@@ -92,6 +93,7 @@ class _Outcomes:
 def log(monkeypatch) -> _RecordingLog:
     recorder = _RecordingLog()
     monkeypatch.setattr(driver_module, "Log", recorder)
+    monkeypatch.setattr(lock_module, "Log", recorder)
     return recorder
 
 
@@ -287,11 +289,11 @@ class TestLockRelease:
 
     @pytest.fixture(autouse=True)
     def _no_retry_pause(self, monkeypatch) -> None:
-        monkeypatch.setattr(driver_module, "_RELEASE_RETRY_DELAY_SECONDS", 0)
+        monkeypatch.setattr(lock_module, "_RELEASE_RETRY_DELAY_SECONDS", 0)
 
     def _locked(self, monkeypatch, cache, ran):
-        monkeypatch.setattr(driver_module, "_Cache", cache)
-        return driver_module._wrap_without_overlapping(
+        monkeypatch.setattr(lock_module, "_Cache", cache)
+        return lock_module._wrap_without_overlapping(
             "sweep", lambda: ran.append(1), lock_timeout=86400
         )
 
@@ -310,7 +312,7 @@ class TestLockRelease:
         self, monkeypatch, log
     ) -> None:
         ran: list[int] = []
-        cache = _FlakyCache(blips=driver_module._RELEASE_ATTEMPTS)
+        cache = _FlakyCache(blips=lock_module._RELEASE_ATTEMPTS)
         fire = self._locked(monkeypatch, cache, ran)
 
         fire()
@@ -323,7 +325,7 @@ class TestLockRelease:
 
     def test_a_leftover_token_never_releases_a_peer_lock(self, monkeypatch, log) -> None:
         ran: list[int] = []
-        cache = _FlakyCache(blips=driver_module._RELEASE_ATTEMPTS)
+        cache = _FlakyCache(blips=lock_module._RELEASE_ATTEMPTS)
         fire = self._locked(monkeypatch, cache, ran)
         fire()
         # Our lock lapsed and a peer pod took the slot.

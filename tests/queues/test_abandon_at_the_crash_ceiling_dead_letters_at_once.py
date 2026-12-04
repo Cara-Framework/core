@@ -123,9 +123,10 @@ class _LedgerDB(_CrashDB):
         return super().statement(sql, params)
 
 
-def _ledger(*, attempts, live_lease=True, tracker_status="processing"):
+def _ledger(*, attempts, live_lease=True, tracker_status="processing", suspect=False):
     body, payload = _envelope()
     db = _LedgerDB(body, payload, attempts=attempts, tracker_status=tracker_status)
+    db.row["crash_suspect"] = suspect
     if live_lease:
         # A forced exit abandons its OWN live lease.
         db.row["lease_expires_at"] = pendulum.now("UTC").add(seconds=60)
@@ -201,12 +202,16 @@ def test_a_row_another_holder_took_is_never_settled():
 
 # ── one routine for all three ways in ────────────────────────────────────
 def test_recovery_reclaim_and_abandon_settle_the_same_row_the_same_way():
+    # A lapsed lease is a crash loop only for a suspect: a run that had the
+    # worker to itself, so each of its deaths was its own.
     recovered, recovery_store, _body, _payload = _ledger(
-        attempts=_CEILING, live_lease=False
+        attempts=_CEILING, live_lease=False, suspect=True
     )
     result = recovery_store.recover_stale_executions()
 
-    reclaimed, reclaim_store, body, payload = _ledger(attempts=_CEILING, live_lease=False)
+    reclaimed, reclaim_store, body, payload = _ledger(
+        attempts=_CEILING, live_lease=False, suspect=True
+    )
     claim = reclaim_store.claim_execution(body=body, payload=payload)
 
     abandoned, abandon_store, _body, _payload = _ledger(attempts=_CEILING)
@@ -219,6 +224,45 @@ def test_recovery_reclaim_and_abandon_settle_the_same_row_the_same_way():
     for db in (recovered, reclaimed, abandoned):
         assert _crash_loop_settled(db)
         assert "crash_loop" in db.events
+
+
+def test_a_death_beside_other_runs_at_the_ceiling_is_not_a_crash_loop():
+    # The run that died shared its worker, so the death may be a neighbour's
+    # (an OOM kill takes every run in the process): the attempt is refunded
+    # and the row comes back as a suspect instead of being dead-lettered.
+    recovered, recovery_store, _body, _payload = _ledger(
+        attempts=_CEILING, live_lease=False
+    )
+    result = recovery_store.recover_stale_executions()
+
+    reclaimed, reclaim_store, body, payload = _ledger(attempts=_CEILING, live_lease=False)
+    claim = reclaim_store.claim_execution(body=body, payload=payload)
+
+    assert result["requeued"] == 1 and result["reconciled"] == 0
+    assert claim == DeliveryClaim("isolate")
+    for db in (recovered, reclaimed):
+        assert "crash_loop" not in db.events
+        assert (db.row["status"], db.row["attempts"]) == ("pending", _CEILING - 1)
+        assert db.row["crash_suspect"] is True
+        assert db.row["lease_token"] is None
+
+
+def test_a_suspect_that_dies_alone_below_the_ceiling_keeps_its_attempt():
+    db, store, body, payload = _ledger(
+        attempts=_CEILING - 1, live_lease=False, suspect=True
+    )
+
+    beside_others = store.claim_execution(body=body, payload=payload)
+
+    # The dead isolated execution stays counted; the row is still leased only
+    # to a worker that runs nothing beside it.
+    assert beside_others == DeliveryClaim("isolate")
+    assert (db.row["status"], db.row["attempts"]) == ("pending", _CEILING - 1)
+
+    alone = store.claim_execution(body=body, payload=payload, isolated=True)
+
+    assert alone.outcome == "claimed"
+    assert db.row["attempts"] == _CEILING
 
 
 def test_recovery_below_the_ceiling_still_requeues():

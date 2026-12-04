@@ -69,16 +69,20 @@ class QueueJobDeliveryStore:
     #: before the row is settled ``dead_lettered`` instead of re-run. This is
     #: deliberately not the job's ``max_attempts``: that budget is spent by
     #: failures the worker lives to route and rides the envelope, across
-    #: retry rows, while ``attempts`` here counts one row's executions. Every
-    #: exit the worker chooses (a graceful shutdown, a forced one, the stop a
-    #: handler past its timeout asks for) hands its claims back
-    #: (:meth:`abandon_execution`) with the attempt refunded, so a deploy or
-    #: a bystander of another run's hang costs nothing; only the run past its
-    #: own timeout and a death the worker does not choose (OOM, SIGKILL)
-    #: count. Past the ceiling ``failed()`` runs and the row waits for an
+    #: retry rows, while ``attempts`` here counts the executions charged to
+    #: one row. Every exit the worker chooses (a graceful shutdown, a forced
+    #: one, the stop a handler past its timeout asks for) hands its claims
+    #: back (:meth:`abandon_execution`) with the attempt refunded, so a deploy
+    #: or a bystander of another run's hang costs nothing. A death the worker
+    #: does not choose (OOM, SIGKILL) is charged only to a row that ran alone
+    #: (``_DeliveryCrashLoop``: the rows of a shared execution are refunded
+    #: and run isolated next); the run past its own timeout is charged as it
+    #: is. Past the ceiling ``failed()`` runs and the row waits for an
     #: operator: dead-letter triage never replays a crash loop.
     CRASH_RECLAIM_CEILING = 3
-    CRASH_LOOP_REASON = f"crash_loop: worker died in {CRASH_RECLAIM_CEILING} executions"
+    CRASH_LOOP_REASON = (
+        f"crash_loop: worker died in {CRASH_RECLAIM_CEILING} executions of its own"
+    )
 
     #: How many stall budgets an aged row may wait on a queue that is still
     #: moving before it counts as stuck anyway: bounded excuse, not a mute.
@@ -561,6 +565,8 @@ class QueueJobDeliveryStore:
     complete_with_tracker = _DeliveryExecution._delivery_complete_with_tracker
     dead_letter = _DeliveryExecution._delivery_dead_letter
     _settle_crash_loop = _DeliveryCrashLoop._delivery_settle_crash_loop
+    _return_after_worker_death = _DeliveryCrashLoop._delivery_return_after_worker_death
+    _account_dead_execution = _DeliveryCrashLoop._delivery_account_dead_execution
     _abandon_at_crash_ceiling = _DeliveryCrashLoop._delivery_abandon_at_crash_ceiling
 
     dead_letter_with_tracker = _DeliverySettlement._delivery_dead_letter_with_tracker

@@ -21,14 +21,40 @@ class ActiveJobCancellationRegistry:
     those by letting the broker redeliver their unacknowledged messages.
 
     It is also a run's one handle on the worker that owns it: ``stop_worker``
-    is that worker's own shutdown request (``request_worker_stop``).
+    is that worker's own shutdown request (``request_worker_stop``), and
+    ``worker_stopping`` reads whether that worker has stopped taking work, and
+    ``single_slot`` whether that worker runs one delivery at a time.
     """
 
-    def __init__(self, *, stop_worker: Callable[[str], None] | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        stop_worker: Callable[[str], None] | None = None,
+        worker_stopping: Callable[[], bool] | None = None,
+        single_slot: bool = False,
+    ) -> None:
         self._lock = threading.Lock()
         self._tasks: dict[int, tuple[asyncio.AbstractEventLoop, asyncio.Task]] = {}
         self._cancellation_requested = False
         self._stop_worker = stop_worker
+        self._worker_stopping = worker_stopping
+        self._single_slot = bool(single_slot)
+
+    @property
+    def single_slot(self) -> bool:
+        """Whether the owning worker has one consumer slot: every delivery it
+        runs has the process to itself, so none of them needs the
+        run-isolation gate (``_IsolatedExecution``)."""
+        return self._single_slot
+
+    @property
+    def worker_stopping(self) -> bool:
+        """Whether the owning worker is shutting down (it takes no new work
+        from then on). A delivery still waiting to start leaves its broker
+        copy for redelivery instead of starting a run the drain would cut."""
+        if self._cancellation_requested:
+            return True
+        return self._worker_stopping is not None and bool(self._worker_stopping())
 
     def request_worker_stop(self, reason: str) -> bool:
         """Ask the owning worker for its bounded shutdown; False when none owns

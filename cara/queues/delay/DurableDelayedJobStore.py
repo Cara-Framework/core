@@ -81,18 +81,15 @@ class DurableDelayedJobStore:
         dispatched_at = now.to_iso8601_string()
         tenant_fields = self.driver._tenant_payload(job, merged)
 
+        # The open-row index is the fold, whichever door the job came
+        # through: a delayed unique job folds exactly as an immediate push
+        # (``_amqp_delivery_push``) and ``Bus.dispatch`` do. This door used
+        # to refuse a unique job that ``Bus.dispatch`` had not prepared, so a
+        # sync caller that needed a delay could not dispatch a unique job at
+        # all and kept a non-unique twin beside it.
         unique_key = options.get("unique_key")
-        is_source_retry = (
-            options.get("source_delivery_job_id") is not None
-            or options.get("source_delivery_lease_token") is not None
-        )
-        if isinstance(job, UniqueJob):
-            if explicit_job_id is None and not is_source_retry:
-                raise QueueException("UniqueJob dispatch must go through Bus.dispatch().")
-            if unique_key is None:
-                raise QueueException(
-                    "UniqueJob dispatch requires originating uniqueness metadata."
-                )
+        if unique_key is None and isinstance(job, UniqueJob):
+            unique_key = job.unique_id()
 
         database = self._db()
         with database.transaction():

@@ -327,6 +327,22 @@ class MetricsBase:
         labelnames=("queue", "job_class"),
         registry=REGISTRY,
     )
+    # Above 0 this worker process starts no other delivery: a crash suspect
+    # is waiting for the runs in flight to end, or running alone
+    # (``commands/core/RunIsolationGate``). A gauge so an alert can fire
+    # while the lane is held, not after.
+    queue_isolation_holding = Gauge(
+        metric_name("queue_isolation_holding"),
+        "Crash-suspect deliveries waiting for or holding this worker process alone.",
+        registry=REGISTRY,
+    )
+    queue_isolation_seconds = Histogram(
+        metric_name("queue_isolation_seconds"),
+        "Time a crash suspect held its worker's intake: waiting, then running alone.",
+        labelnames=("queue", "phase"),
+        buckets=histogram_buckets_long(),
+        registry=REGISTRY,
+    )
     queue_worker_ready = Gauge(
         metric_name("queue_worker_ready"),
         "1 only after the worker validates its queue driver and queue ownership.",

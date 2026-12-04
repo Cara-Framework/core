@@ -17,23 +17,20 @@ import asyncio
 import contextlib
 import inspect
 import logging
-import os
-import threading
 import time as _time
-import uuid as _uuid
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from cara.broadcasting import drained
 from cara.exceptions import IdempotencyOverlapException, InvalidArgumentException
-from cara.facades import Cache as _Cache
 from cara.facades import Log
 from cara.observability import MetricsBase
 from cara.queues import ConcurrencyExceeded, JobThrottledException
 from cara.scheduling.contracts import SchedulingContract
 
 from . import _ScheduleTriggers
+from ._OverlapLock import _wrap_without_overlapping
 from ._PoolTicks import (
     _DEFAULT_EXECUTOR,
     _job_pool,
@@ -49,12 +46,6 @@ _logger = logging.getLogger("cara.scheduling")
 #: is a gate's refusal; ``overrun`` is the engine's: the previous fire is
 #: still running or still waiting for a thread of its pool.
 _OUTCOMES = ("success", "failure", "throttled", "missed", "skipped", "overrun")
-
-# A failed overlap-lock release is retried this many times, a short pause
-# apart, before its token is left for the next fire to release: a cache blip
-# usually clears within a fraction of a second.
-_RELEASE_ATTEMPTS = 3
-_RELEASE_RETRY_DELAY_SECONDS = 0.2
 
 # ── Prometheus instrumentation wrapper ────────────────────────────────
 
@@ -126,97 +117,6 @@ def _instrument_scheduled(
 
     _sync_wrapped.__name__ = getattr(callback, "__name__", f"scheduled_{identifier}")
     return _sync_wrapped
-
-
-def _wrap_without_overlapping(
-    identifier: str, callback: Callable, lock_timeout: int
-) -> Callable:
-    """Wrap ``callback`` so concurrent fires across processes are serialized.
-
-    APScheduler's own ``max_instances=1`` only guards same-process re-entry;
-    a second pod (or a second worker that booted the scheduler) sees a
-    fresh in-memory state and happily fires the same job at the same
-    wall-clock minute. The ``Cache.add`` primitive in Cara is atomic
-    (Redis ``SET NX`` underneath) so it gives us a distributed mutex
-    without pulling in a new dependency.
-
-    On contention the run is *skipped*, not queued — matching Laravel's
-    ``withoutOverlapping`` semantics: it raises ``JobThrottledException``,
-    the refusal every gate raises, so the instrumentation counts it
-    ``skipped`` and a catch-up entry keeps the fire owed. The lock TTL caps
-    tail damage if the holder crashes before releasing.
-
-    OWNER-FENCED: each fire acquires with a UNIQUE ``{pid}:{uuid}`` owner token
-    (``add``, atomic SET-NX) and releases with ``forget_if(key, owner)`` (atomic
-    compare-and-delete). The previous ``add("1")`` + bare ``forget(key)`` had no
-    owner fence, so a run that overran ``lock_timeout`` (the TTL then lapsed and
-    a peer/pod re-acquired) would delete the PEER's freshly-acquired lock on its
-    ``finally`` — letting a third fire start while two were already running. The
-    token makes release delete ONLY our own still-held lock.
-
-    A release that fails (a cache blip) is retried briefly, logged, and its
-    token REMEMBERED: the next fire in this process first releases that
-    token again — still compare-and-delete, so a lock a peer has since taken
-    is never touched. Before, one failed release left the entry skipping
-    every fire for the whole lock TTL (a day by default) with nothing logged
-    above DEBUG.
-    """
-
-    lock_key = f"scheduler:lock:{identifier}"
-    unreleased: set[str] = set()
-    unreleased_guard = threading.Lock()
-
-    def _new_owner() -> str:
-        return f"{os.getpid()}:{_uuid.uuid4().hex}"
-
-    def _release(owner: str, attempts: int) -> bool:
-        for attempt in range(attempts):
-            try:
-                _Cache.forget_if(lock_key, owner)
-                return True
-            except Exception:
-                if attempt + 1 < attempts:
-                    _time.sleep(_RELEASE_RETRY_DELAY_SECONDS * (attempt + 1))
-                    continue
-                Log.warning(
-                    "Scheduled job '%s' could not release its overlap lock; "
-                    "the next fire retries the release.",
-                    identifier,
-                    category="scheduler",
-                    exc_info=True,
-                )
-        return False
-
-    def _release_leftovers() -> None:
-        with unreleased_guard:
-            leftovers = list(unreleased)
-        for owner in leftovers:
-            if _release(owner, attempts=1):
-                with unreleased_guard:
-                    unreleased.discard(owner)
-
-    def _sync_locked(*a, **kw):
-        _release_leftovers()
-        owner = _new_owner()
-        if not _Cache.add(lock_key, owner, lock_timeout):
-            Log.info(
-                "Scheduled job '%s' skipped — previous run still in flight.",
-                identifier,
-                category="scheduler",
-            )
-            raise JobThrottledException(
-                f"Scheduled job '{identifier}': previous run still in flight",
-                key=lock_key,
-            )
-        try:
-            return callback(*a, **kw)
-        finally:
-            if not _release(owner, attempts=_RELEASE_ATTEMPTS):
-                with unreleased_guard:
-                    unreleased.add(owner)
-
-    _sync_locked.__name__ = getattr(callback, "__name__", f"locked_{identifier}")
-    return _sync_locked
 
 
 def _count_skipped_fire(identifier: str) -> None:
@@ -424,9 +324,9 @@ class APSchedulerDriver(SchedulingContract):
         # the fire owed; the instrumentation, which counts each fire once.
         fire = _run_to_completion(identifier, callback)
         if isinstance(options, dict) and options.get("without_overlapping"):
-            # Lock TTL falls back to one day — matches the
-            # ``ScheduleBuilder.without_overlapping`` default and prevents a
-            # crashed holder from blocking the slot forever.
+            # The ceiling of one run's hold falls back to one day, the
+            # ``ScheduleBuilder.without_overlapping`` default; the lock
+            # itself is a short lease the run renews (``_OverlapLock``).
             lock_timeout = int(options.get("lock_timeout", 86400))
             fire = _wrap_without_overlapping(identifier, fire, lock_timeout)
         catch_up = isinstance(options, dict) and bool(options.get("catch_up"))

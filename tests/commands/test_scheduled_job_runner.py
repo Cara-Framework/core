@@ -22,9 +22,9 @@ class _App:
 
     def make(self, key: Any) -> Any:
         self.made.append(key)
-        # Annotations are strings under ``from __future__ import annotations``.
-        if key in (_Dependency, "_Dependency"):
-            return _Dependency()
+        # Like the real container: a class is built; a bare string is a
+        # binding key this fake has none of. The runner must hand over the
+        # resolved class even though this module is PEP 563.
         if isinstance(key, type):
             return key()
         raise RuntimeError("unbound")
@@ -106,3 +106,31 @@ def test_handle_errors_propagate(chain) -> None:
 
     with pytest.raises(ValueError):
         asyncio.run(runner.run_scheduled_job_inline(_App(), _Boom))
+
+
+def test_a_pep_563_dependency_reaches_the_container_as_its_class(chain) -> None:
+    # This module is ``from __future__ import annotations``: the raw
+    # signature carries ``"_Dependency"`` and ``"int"`` as strings.
+    app = _App()
+    asyncio.run(runner.run_scheduled_job_inline(app, _CentralJob))
+    (job,) = chain
+    assert isinstance(job.calls[0]["dep"], _Dependency)
+    assert _Dependency in app.made
+    assert "_Dependency" not in app.made
+
+
+def test_a_primitive_parameter_keeps_its_default_instead_of_a_built_zero(chain) -> None:
+    app = _App()
+    asyncio.run(runner.run_scheduled_job_inline(app, _CentralJob))
+    (job,) = chain
+    assert job.calls[0]["limit"] == 1
+    assert int not in app.made
+
+
+def test_an_unresolvable_annotation_is_a_broken_contract(chain) -> None:
+    class _Broken(_CentralJob):
+        async def handle(self, dep: _NoSuchDependency) -> None:  # noqa: F821
+            raise AssertionError("never reached")
+
+    with pytest.raises(NameError):
+        asyncio.run(runner.run_scheduled_job_inline(_App(), _Broken))

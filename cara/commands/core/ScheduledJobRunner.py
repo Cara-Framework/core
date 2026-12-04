@@ -21,7 +21,8 @@ from __future__ import annotations
 
 import contextlib
 import inspect
-from typing import Any
+from types import UnionType
+from typing import Any, Union, get_args, get_origin, get_type_hints
 
 from cara.context import Tenancy
 from cara.queues.middleware import run_through_middleware_async
@@ -29,6 +30,9 @@ from cara.queues.middleware import run_through_middleware_async
 #: The narrow failures tolerated around optional setup (the idempotency
 #: opt-out, a DI resolution) — a real programming error still surfaces.
 OPTIONAL_SETUP_ERRORS = (OSError, RuntimeError, AttributeError, ConnectionError)
+
+#: Configuration types — set by an entry's ``kwargs`` or defaulted, never DI.
+_PRIMITIVES = (str, int, float, bool, bytes)
 
 
 def instantiate_scheduled_job(
@@ -47,15 +51,40 @@ def instantiate_scheduled_job(
 def scheduled_handle_kwargs(
     application: Any, handle: Any, kwargs: dict[str, Any]
 ) -> dict[str, Any]:
-    """``handle()``'s arguments: the entry's ``kwargs`` first, then DI."""
+    """``handle()``'s arguments: the entry's ``kwargs`` first, then DI.
+
+    A job module written under PEP 563 (``from __future__ import
+    annotations``) carries every annotation as a string; the container needs
+    the class. The hints are resolved against the handle's own module globals,
+    as ``CommandRunner`` does for commands — an annotation that does not
+    resolve is a broken job contract and raises instead of silently resolving
+    the parameter to nothing. Only a class is a dependency: a primitive
+    (``limit: int = 1``) is configuration, set by the entry's ``kwargs`` or
+    left at its default — the container would otherwise build ``int()`` and
+    replace the default with ``0``.
+    """
+    hints = get_type_hints(handle)
     resolved: dict[str, Any] = {}
-    for name, parameter in inspect.signature(handle).parameters.items():
+    for name in inspect.signature(handle).parameters:
         if name in kwargs:
             resolved[name] = kwargs[name]
-        elif parameter.annotation is not inspect.Parameter.empty:
+            continue
+        dependency = _dependency_class(hints.get(name))
+        if dependency is not None:
             with contextlib.suppress(*OPTIONAL_SETUP_ERRORS):
-                resolved[name] = application.make(parameter.annotation)
+                resolved[name] = application.make(dependency)
     return resolved
+
+
+def _dependency_class(annotation: Any) -> type | None:
+    """The class a resolved hint asks the container for; ``None`` for a
+    primitive, a typing construct or no hint. ``Optional[T]`` follows ``T``."""
+    if get_origin(annotation) in (Union, UnionType):
+        members = [arg for arg in get_args(annotation) if arg is not type(None)]
+        annotation = members[0] if len(members) == 1 else None
+    if not inspect.isclass(annotation) or annotation in _PRIMITIVES:
+        return None
+    return annotation
 
 
 async def run_scheduled_job_inline(

@@ -24,7 +24,7 @@ from cara.queues import (
     default_max_throttle_attempts,
 )
 
-from . import _ForcedExit, _JobExecution
+from . import _ForcedExit, _IsolatedExecution, _JobExecution
 from .ActiveJobCancellationRegistry import ActiveJobCancellationRegistry
 from .DeliverySettlementError import DeliverySettlementError
 
@@ -655,7 +655,7 @@ class JobProcessor:
             return
         JobProcessor._broker_nack(channel, method_frame.delivery_tag, requeue=False)
 
-    process_message = staticmethod(_JobExecution._process_message)
+    process_message = staticmethod(_IsolatedExecution._process_message)
 
 
 _JobExecution._bind_job_processor(JobProcessor)

@@ -217,10 +217,10 @@ def _register_scheduled_dict_job(self, spec: dict[str, Any]) -> dict[str, Any] |
     # immediately. Default stays False so existing entries that
     # rely on overlap (or that implement their own internal
     # ``Cache.add`` fence) keep their current behaviour.
-    # ``lock_timeout`` mirrors the
-    # ``APSchedulerDriver._wrap_without_overlapping`` default of
-    # 86400 s (1 day) so a crashed holder can't wedge the slot
-    # forever — same TTL the rest of the lock surface uses.
+    # ``lock_timeout`` is the longest one run may hold the lock (the
+    # ``ScheduleBuilder.without_overlapping`` default, 86400 s); a
+    # crashed holder frees the slot within one heartbeat lease
+    # (``scheduling/drivers/_OverlapLock``).
     if spec.get("without_overlapping"):
         builder.without_overlapping(
             timeout=int(spec.get("lock_timeout", 86400)),

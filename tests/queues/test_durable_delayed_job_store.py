@@ -11,7 +11,7 @@ import pytest
 from cara.commands.core.JobProcessor import JobProcessor
 from cara.context import Tenancy
 from cara.exceptions import QueueException
-from cara.queues.contracts import Queueable, ShouldQueue
+from cara.queues.contracts import Queueable, ShouldQueue, UniqueJob
 from cara.queues.delay import DurableDelayedJobStore
 from cara.queues.serializers import SignedJsonJobSerializer
 from cara.queues.tracking.JobTracker import JobTracker
@@ -199,6 +199,40 @@ def test_schedule_registers_future_v2_delivery_and_settles_source_atomically():
     )
     assert decoded["attempts"] == 1
     assert decoded["throttle_attempts"] == 7
+
+
+class UniqueDelayedJob(UniqueJob, DelayedTestJob):
+    def unique_id(self) -> str:
+        return f"item:{self.item_id}"
+
+
+def test_a_delayed_unique_job_carries_its_own_key_to_the_ledger():
+    """``Queue.later`` of a unique job folds like ``Queue.push`` does: the
+    door derives the key. It used to refuse a unique job ``Bus.dispatch``
+    had not prepared, so a delayed wake-up had to stay non-unique."""
+    db = _DB()
+    store, ledger = _store(db)
+
+    store.schedule(
+        UniqueDelayedJob(17),
+        pendulum.now("UTC").add(seconds=30),
+        {"tenant_id": 5},
+    )
+
+    assert ledger.registered[0]["payload"]["unique_key"] == "item:17"
+
+
+def test_a_key_the_dispatcher_prepared_is_kept():
+    db = _DB()
+    store, ledger = _store(db)
+
+    store.schedule(
+        UniqueDelayedJob(17),
+        pendulum.now("UTC").add(seconds=30),
+        {"tenant_id": 5, "unique_key": "prepared:17"},
+    )
+
+    assert ledger.registered[0]["payload"]["unique_key"] == "prepared:17"
 
 
 class ChannelDelayedJob(DelayedTestJob):

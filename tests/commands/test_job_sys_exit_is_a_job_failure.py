@@ -54,7 +54,7 @@ def test_a_job_that_exits_is_settled_as_a_failure(monkeypatch) -> None:
     events: list[str] = []
     store = SimpleNamespace(
         execution_heartbeat_seconds=30,
-        claim_execution=lambda *, body, payload: DeliveryClaim(
+        claim_execution=lambda *, body, payload, isolated=False: DeliveryClaim(
             "claimed", "lease", lease_deadline=pendulum.now("UTC").add(seconds=600)
         ),
         renew_execution=lambda *_a, **_k: True,

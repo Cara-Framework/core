@@ -1,4 +1,20 @@
-"""The crash ceiling's one settlement: a row whose executions keep dying."""
+"""What a worker's death costs the rows it was running, and the crash ceiling.
+
+WHO IS CHARGED FOR A DEATH. A worker runs several deliveries at once, and a
+death it did not choose (the kernel's OOM killer, SIGKILL, a lost host) ends
+all of them with nothing to say which one caused it. Charging every row meant
+three such deaths dead-lettered a bystander as a crash loop, which nothing
+replays. So the death of a SHARED execution is charged to nobody: each row
+gets its attempt back and is marked ``crash_suspect``. A suspect is only ever
+claimed by a worker that runs nothing beside it (``claim_execution`` answers
+``isolate`` until the worker holds its run-isolation gate), so the next death
+of that row has one possible cause and is charged to it. A bystander finishes
+its isolated run and is done; the row that kills its worker does so alone
+until it reaches the ceiling, taking no other row with it.
+
+A run past its own timeout is charged without any of this
+(``abandon_execution(refund_attempt=False)``): its cause is already known.
+"""
 
 from __future__ import annotations
 
@@ -6,7 +22,126 @@ from typing import Any
 
 import pendulum
 
+from cara.exceptions import QueueException
 from cara.facades import Log
+from cara.queues.tracking.JobTracker import JobTracker
+
+from .DeliveryClaim import DeliveryClaim
+
+
+def _delivery_return_after_worker_death(
+    self,
+    database: Any,
+    job_id: str,
+    now: pendulum.DateTime,
+    *,
+    ran_alone: bool,
+    holds: str,
+    holds_params: list[Any],
+    republish: bool,
+) -> bool:
+    """Put one ``processing`` row whose worker died back to ``pending``.
+
+    The one place a death the worker did not choose is accounted for, shared
+    by stale-lease recovery and a broker copy reclaiming a lapsed row. Both
+    hold the row locked and pass ``ran_alone``, the ``crash_suspect`` they
+    read: the dead execution was isolated exactly when the row was already a
+    suspect (a suspect is never claimed otherwise), and only then keeps its
+    attempt. A shared execution's attempt is refunded and the row becomes a
+    suspect.
+
+    ``holds`` is the caller's SQL proof that the lease it read is still the
+    row's (``holds_params`` bound in order); ``False`` means another holder
+    took the row and nothing was written. ``republish`` returns the row to
+    the publication outbox (recovery: the broker copy may be gone); a caller
+    holding the broker copy keeps the row published.
+    """
+    outbox = (
+        "publish_status = %s, publish_retry_at = %s, published_at = NULL, "
+        "publish_lease_token = NULL, publish_lease_expires_at = NULL, "
+        "last_publish_error = NULL, "
+        if republish
+        else ""
+    )
+    outbox_params = [self.PUBLISH_PENDING, now] if republish else []
+    refund = "" if ran_alone else "attempts = GREATEST(attempts - 1, 0), "
+    affected = database.statement(
+        f"UPDATE {self.table} SET status = %s, {outbox}{refund}"
+        "crash_suspect = TRUE, lease_token = NULL, lease_expires_at = NULL, "
+        f"updated_at = %s WHERE job_id = %s AND status = %s AND {holds}",
+        [
+            self.STATUS_PENDING,
+            *outbox_params,
+            now,
+            job_id,
+            self.STATUS_PROCESSING,
+            *holds_params,
+        ],
+    )
+    if not self._affected(affected):
+        return False
+    if ran_alone:
+        Log.warning(
+            "Queue delivery %s: its worker died while it ran alone; the "
+            "execution counts toward the crash ceiling.",
+            job_id,
+            category="cara.queue.delivery",
+        )
+    else:
+        Log.warning(
+            "Queue delivery %s: its worker died while it ran beside other "
+            "jobs; the execution is not counted and its next run is isolated.",
+            job_id,
+            category="cara.queue.delivery",
+        )
+    return True
+
+
+def _delivery_account_dead_execution(
+    self,
+    database: Any,
+    job_id: str,
+    db_job_id: int,
+    row: Any,
+    now: pendulum.DateTime,
+) -> DeliveryClaim | None:
+    """Account for the dead execution a broker copy found on its row.
+
+    ``claim_execution`` holds ``row`` locked, read its lease as lapsed and its
+    tracker as open. Answers the terminal claim when the death reached the
+    ceiling; otherwise the row is ``pending`` again (still published: the
+    caller holds its broker copy), its tracker reset, and ``None`` lets the
+    claim go on.
+    """
+    ran_alone = bool(self._row_value(row, "crash_suspect"))
+    holds = "(lease_expires_at IS NULL OR lease_expires_at <= %s)"
+    if (
+        ran_alone
+        and int(self._row_value(row, "attempts") or 0) >= self.CRASH_RECLAIM_CEILING
+    ):
+        if not self._settle_crash_loop(
+            database, job_id, db_job_id, now, holds=holds, holds_params=[now]
+        ):
+            raise QueueException("Queue delivery crash-loop settlement was lost.")
+        return DeliveryClaim(
+            self.STATUS_DEAD_LETTERED, terminal_reason=self.CRASH_LOOP_REASON
+        )
+    if not self._return_after_worker_death(
+        database,
+        job_id,
+        now,
+        ran_alone=ran_alone,
+        holds=holds,
+        holds_params=[now],
+        republish=False,
+    ):
+        raise QueueException("Queue delivery dead-execution recovery was lost.")
+    database.statement(
+        *JobTracker.reset_statement(
+            db_job_id, now, only_from=("pending", "processing", "retrying")
+        )
+    )
+    return None
 
 
 def _delivery_settle_crash_loop(

@@ -60,8 +60,15 @@ def _delivery_claim_execution(
     *,
     body: bytes | str | dict[str, Any],
     payload: dict[str, Any],
+    isolated: bool = False,
 ) -> DeliveryClaim:
-    """Atomically validate identity and lease one delivery for execution."""
+    """Atomically validate identity and lease one delivery for execution.
+
+    ``isolated`` is the worker's word that it runs nothing beside this
+    delivery. A row whose last execution ended with its worker dead is leased
+    only then; otherwise the answer is ``isolate`` and nothing is leased
+    (``_DeliveryCrashLoop``).
+    """
     digest = SignedJsonJobSerializer.canonical_envelope_sha256(body)
     job_id = str(payload["job_id"])
     # The signed budget fitted the lease policy it was signed under; a later,
@@ -89,7 +96,7 @@ def _delivery_claim_execution(
     with database.transaction():
         row = database.select_one(
             f"SELECT job_id, db_job_id, payload_sha256, tenant_mode, "
-            f"tenant_id, status, attempts, "
+            f"tenant_id, status, attempts, crash_suspect, "
             f"lease_token, lease_expires_at, expires_at, available_at, "
             f"terminal_reason "
             f"FROM {self.table} "
@@ -182,27 +189,25 @@ def _delivery_claim_execution(
                 category="cara.queue.delivery",
             )
             return DeliveryClaim(self.STATUS_EXPIRED, terminal_reason=refused_reason)
-        if (
-            reclaimed
-            and int(self._row_value(row, "attempts") or 0) >= self.CRASH_RECLAIM_CEILING
-            and self._tracker_is_open(database, int(payload["db_job_id"]))
+        suspect = bool(self._row_value(row, "crash_suspect"))
+        if (reclaimed or suspect) and self._tracker_is_open(
+            database, int(payload["db_job_id"])
         ):
-            # A surviving broker copy reached the row before the relay's
-            # recovery did: the same ceiling, on the other way back in. A
-            # finished tracker is not refused; the worker reconciles it. The
-            # row is locked and its lease was read as lapsed (or absent).
-            if not self._settle_crash_loop(
-                database,
-                job_id,
-                int(payload["db_job_id"]),
-                now,
-                holds="(lease_expires_at IS NULL OR lease_expires_at <= %s)",
-                holds_params=[now],
-            ):
-                raise QueueException("Queue delivery crash-loop settlement was lost.")
-            return DeliveryClaim(
-                self.STATUS_DEAD_LETTERED, terminal_reason=self.CRASH_LOOP_REASON
-            )
+            # A finished tracker is none of this: its body ended, the worker
+            # reconciles the row without running it. The row is locked and,
+            # when reclaimed, its lease was read as lapsed (or absent).
+            if reclaimed:
+                # A surviving broker copy reached the row before the relay's
+                # recovery did: the same accounting of the dead execution,
+                # and the same ceiling, on the other way back in.
+                refused = self._account_dead_execution(
+                    database, job_id, int(payload["db_job_id"]), row, now
+                )
+                if refused is not None:
+                    return refused
+                reclaimed = False
+            if not isolated:
+                return DeliveryClaim("isolate")
 
         token = uuid.uuid4().hex
         affected = database.statement(

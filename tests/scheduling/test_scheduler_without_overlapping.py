@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import threading
 from typing import Any
 
 import pytest
@@ -42,7 +43,10 @@ from cara.testing.fakes.CacheFake import CacheFake
 # name — the mutex reads its ``Cache`` / ``Log`` bindings as module
 # globals, so the fake has to be installed there.
 driver_module = importlib.import_module("cara.scheduling.drivers.APSchedulerDriver")
-_wrap_without_overlapping = driver_module._wrap_without_overlapping
+# The mutex lives in its own module; the driver only wires it in.
+lock_module = importlib.import_module("cara.scheduling.drivers._OverlapLock")
+heartbeat_module = importlib.import_module("cara.queues.LeaseHeartbeat")
+_wrap_without_overlapping = lock_module._wrap_without_overlapping
 
 
 class _SilentLog:
@@ -78,7 +82,9 @@ def cache(monkeypatch) -> CacheFake:
     provides atomically, so the owner fence is exercised for real.
     """
     fake = CacheFake()
-    monkeypatch.setattr(driver_module, "_Cache", fake)
+    monkeypatch.setattr(lock_module, "_Cache", fake)
+    monkeypatch.setattr(lock_module, "Log", _SilentLog)
+    monkeypatch.setattr(heartbeat_module, "Log", _SilentLog)
     monkeypatch.setattr(driver_module, "Log", _SilentLog)
     return fake
 
@@ -218,11 +224,19 @@ class TestDriverWrapsOnlyWhenAsked:
         self._registered_callback(driver)()
         assert ran == ["hit"]
 
-    def test_lock_timeout_defaults_to_one_day(self, cache) -> None:
-        """A flagged entry with no explicit timeout must still cap the
-        TTL, so a holder that dies mid-run cannot wedge the slot
-        forever. 86400 mirrors the documented driver fallback."""
+    def test_lock_timeout_defaults_to_one_day(self, cache, monkeypatch) -> None:
+        """A flagged entry with no explicit timeout holds its lock for at
+        most a day (the documented fallback), on a lease it renews: a holder
+        that dies mid-run frees the slot within that lease."""
         observed: list[int | None] = []
+        ceilings: list[int] = []
+        wrap = lock_module._wrap_without_overlapping
+
+        def _recording_wrap(identifier, callback, lock_timeout):
+            ceilings.append(lock_timeout)
+            return wrap(identifier, callback, lock_timeout)
+
+        monkeypatch.setattr(driver_module, "_wrap_without_overlapping", _recording_wrap)
         driver = _EngineFreeDriver()
 
         driver.schedule_job(
@@ -233,7 +247,8 @@ class TestDriverWrapsOnlyWhenAsked:
         )
         self._registered_callback(driver)()
 
-        assert observed == [86400]
+        assert ceilings == [86400]
+        assert observed == [lock_module.OVERLAP_LEASE_SECONDS]
 
 
 # ── The mutex wrapper itself ──────────────────────────────────────────
@@ -272,18 +287,127 @@ class TestSyncWrapper:
         assert ran == []
         assert cache.get("scheduler:lock:job:held") == "peer-owner"
 
-    def test_the_lock_ttl_is_the_configured_timeout(self, cache) -> None:
-        """The TTL caps tail damage when a holder dies mid-run."""
+    def test_the_lock_is_taken_for_one_lease_not_the_whole_timeout(self, cache) -> None:
+        """A killed holder frees the entry within one lease. Taken for the
+        whole ``lock_timeout`` (a day by default), its lock kept every later
+        fire refused until the day was over."""
         observed: list[int | None] = []
 
         wrapped = _wrap_without_overlapping(
             "job:ttl",
             lambda: observed.append(cache.ttl_of("scheduler:lock:job:ttl")),
-            lock_timeout=900,
+            lock_timeout=86400,
         )
         wrapped()
 
-        assert observed == [900]
+        assert observed == [lock_module.OVERLAP_LEASE_SECONDS]
+
+    def test_a_timeout_shorter_than_the_lease_is_the_whole_hold(self, cache) -> None:
+        observed: list[int | None] = []
+
+        wrapped = _wrap_without_overlapping(
+            "job:short",
+            lambda: observed.append(cache.ttl_of("scheduler:lock:job:short")),
+            lock_timeout=45,
+        )
+        wrapped()
+
+        assert observed == [45]
+
+    def test_a_running_body_keeps_renewing_its_lock(self, cache, monkeypatch) -> None:
+        """The lock of a body that outruns one lease is still its own: the
+        heartbeat renews it with the owner's token while the body runs."""
+        monkeypatch.setattr(lock_module, "OVERLAP_LEASE_SECONDS", 1)
+        key = "scheduler:lock:job:long"
+        renewed = threading.Event()
+        renewals: list[Any] = []
+        touch_if = cache.touch_if
+
+        def _recording_touch_if(lock_key, owner, ttl):
+            landed = touch_if(lock_key, owner, ttl)
+            renewals.append((lock_key, owner, ttl, landed))
+            renewed.set()
+            return landed
+
+        monkeypatch.setattr(cache, "touch_if", _recording_touch_if)
+        owners: list[Any] = []
+
+        def _long_body() -> None:
+            owners.append(cache.get(key))
+            assert renewed.wait(5), "the lock was never renewed while the body ran"
+
+        _wrap_without_overlapping("job:long", _long_body, lock_timeout=3600)()
+
+        assert renewals[0] == (key, owners[0], 1, True)
+        assert not cache.has(key)
+
+    def test_renewal_stops_once_the_run_has_held_the_lock_for_its_timeout(
+        self, cache, monkeypatch
+    ) -> None:
+        """``lock_timeout`` caps one run's hold: a wedged body cannot keep
+        its entry dark for ever."""
+        clock = [1000.0]
+        monkeypatch.setattr(lock_module._time, "monotonic", lambda: clock[0])
+        touched: list[Any] = []
+        monkeypatch.setattr(
+            cache, "touch_if", lambda *a: touched.append(a) or True, raising=True
+        )
+        captured: dict[str, Any] = {}
+
+        class _Heartbeat:
+            def __init__(self, name, *, lease_seconds, renew) -> None:
+                captured.update(name=name, lease_seconds=lease_seconds, renew=renew)
+
+            def start(self):
+                return self
+
+            def stop(self) -> None:
+                captured["stopped"] = True
+
+        monkeypatch.setattr(lock_module, "LeaseHeartbeat", _Heartbeat)
+        verdicts: list[bool] = []
+
+        def _wedged() -> None:
+            verdicts.append(captured["renew"]())
+            clock[0] += 600
+            verdicts.append(captured["renew"]())
+
+        _wrap_without_overlapping("job:wedged", _wedged, lock_timeout=600)()
+
+        assert verdicts == [True, False]
+        assert len(touched) == 1
+        assert captured["lease_seconds"] == lock_module.OVERLAP_LEASE_SECONDS
+        assert captured["stopped"] is True
+
+    def test_a_renewal_never_extends_a_peers_lock(self, cache, monkeypatch) -> None:
+        """Our lock lapsed and a peer took the slot: the renewal is a
+        compare-and-touch on our token, so it misses and stops."""
+        key = "scheduler:lock:job:lapsed"
+        captured: dict[str, Any] = {}
+
+        class _Heartbeat:
+            def __init__(self, name, *, lease_seconds, renew) -> None:
+                captured["renew"] = renew
+
+            def start(self):
+                return self
+
+            def stop(self) -> None:
+                return None
+
+        monkeypatch.setattr(lock_module, "LeaseHeartbeat", _Heartbeat)
+        verdicts: list[bool] = []
+
+        def _lapsed() -> None:
+            cache.forget(key)
+            cache.add(key, "peer-owner", 7)
+            verdicts.append(captured["renew"]())
+
+        _wrap_without_overlapping("job:lapsed", _lapsed, lock_timeout=3600)()
+
+        assert verdicts == [False]
+        assert cache.ttl_of(key) == 7
+        assert cache.get(key) == "peer-owner"
 
     def test_a_crashed_run_still_releases(self, cache) -> None:
         """Otherwise one exception silences the schedule until the TTL
