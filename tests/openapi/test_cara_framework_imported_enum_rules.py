@@ -30,6 +30,12 @@ def _project(tmp_path: Path, monkeypatch, request_source: str) -> Path:
             PACKS = {"large": (3, Decimal("9.99")), "small": (1, Decimal("4.99"))}
             STATUSES = frozenset({"open", "closed"})
 
+            class _Sort:
+                def __init__(self, sql):
+                    self.sql = sql
+
+            SORTS = {"title_asc": _Sort("t"), "title_desc": _Sort("t DESC")}
+
             def live_marketplaces():
                 raise AssertionError("the extractor must never call app code")
             """
@@ -88,6 +94,30 @@ def test_imported_constants_and_model_attributes_become_enums(tmp_path, monkeypa
     # A function is never called to document a rule; that rule stays partial.
     assert "enum" not in properties["market"]
     assert schema["x-cara-rules-partial"] is True
+
+
+def test_a_registry_keyed_by_plain_data_publishes_its_keys(tmp_path, monkeypatch):
+    requests = _project(
+        tmp_path,
+        monkeypatch,
+        f'''
+        from {VOCAB}.Lanes import SORTS
+
+        SORT_RULE = "nullable|string|in:" + ",".join(SORTS)
+
+
+        class SortRequest(FormRequest):
+            """GET /things query."""
+
+            def rules(self):
+                return {{"sort": SORT_RULE}}
+        ''',
+    )
+
+    schema = FormRequestSchemaExtractor(requests).extract()["SortRequest"]
+
+    assert schema["properties"]["sort"]["enum"] == ["title_asc", "title_desc"]
+    assert "x-cara-rules-partial" not in schema
 
 
 def test_a_module_level_tuple_of_model_constants_resolves(tmp_path, monkeypatch):

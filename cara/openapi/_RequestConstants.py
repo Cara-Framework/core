@@ -268,6 +268,13 @@ def _external_values(
                     continue
             if isinstance(value, type) or _inert(value):
                 found[alias.asname or alias.name] = value
+            elif isinstance(value, dict) and all(_inert(key) for key in value):
+                # A registry keyed by plain data (``SORTS = {"title_asc":
+                # TableSort(...)}``): a rule only iterates it, which reads
+                # its keys, so the keys in order are what it documents. A
+                # value read (``SORTS[key]``) is not resolvable on a tuple
+                # and stays partial, as it must.
+                found[alias.asname or alias.name] = tuple(value)
     return found
 
 
