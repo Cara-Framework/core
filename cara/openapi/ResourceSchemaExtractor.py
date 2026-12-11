@@ -60,6 +60,24 @@ def _base_names(cls: ast.ClassDef) -> list[str]:
     return [name for base in cls.bases if (name := _callee_name(base))]
 
 
+def _name_binding(node: ast.AST) -> tuple[str, ast.expr] | None:
+    """``(name, value)`` when ``node`` binds one plain name to a value —
+    ``x = v`` or the annotated ``x: dict = v`` alike — else None."""
+    if (
+        isinstance(node, ast.Assign)
+        and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Name)
+    ):
+        return node.targets[0].id, node.value
+    if (
+        isinstance(node, ast.AnnAssign)
+        and isinstance(node.target, ast.Name)
+        and node.value is not None
+    ):
+        return node.target.id, node.value
+    return None
+
+
 def _opened(schema: dict[str, Any]) -> dict[str, Any]:
     """``schema`` declared to carry keys this extraction cannot name."""
     return {**schema, "additionalProperties": True, "x-fields-partial": True}
@@ -307,20 +325,16 @@ class ResourceSchemaExtractor:
         # ONE key.
         if returned_var is not None:
             for sub in ast.walk(fn):
-                if (
-                    isinstance(sub, ast.Assign)
-                    and len(sub.targets) == 1
-                    and isinstance(sub.targets[0], ast.Name)
-                    and sub.targets[0].id == returned_var
-                ):
-                    literal = dict_payload(sub.value)
+                binding = _name_binding(sub)
+                if binding is not None and binding[0] == returned_var:
+                    literal = dict_payload(binding[1])
                     if literal is not None:
                         self._merge_dict_keys(literal, properties, locals_map)
                         self._append_literal_keys(literal, required)
                         open_schema |= self._merge_spreads(
                             literal, cls, properties, locals_map, parents
                         )
-                    elif (names := _parent_payload(sub.value, cls)) is not None:
+                    elif (names := _parent_payload(binding[1], cls)) is not None:
                         parents.extend(names)
 
         # 3) Subscript assignments and ``.update({...})`` onto the returned
@@ -483,13 +497,9 @@ class ResourceSchemaExtractor:
         ``expired``.)"""
         assigned: dict[str, list[dict[str, Any]]] = {}
         for sub in ast.walk(fn):
-            if (
-                isinstance(sub, ast.Assign)
-                and len(sub.targets) == 1
-                and isinstance(sub.targets[0], ast.Name)
-            ):
-                assigned.setdefault(sub.targets[0].id, []).append(
-                    infer_value_schema(sub.value, None, self._call_types)
+            if (binding := _name_binding(sub)) is not None:
+                assigned.setdefault(binding[0], []).append(
+                    infer_value_schema(binding[1], None, self._call_types)
                 )
         return {
             name: reduce(unify, schemas)
@@ -598,11 +608,17 @@ class ResourceSchemaExtractor:
         """True if ``var`` starts from a model/normaliser call this method did
         not build (``var = row.serialize()`` / ``self.normalize(...)``)."""
         for sub in ast.walk(fn):
+            if isinstance(sub, ast.Assign):
+                named = any(isinstance(t, ast.Name) and t.id == var for t in sub.targets)
+                value = sub.value
+            elif (binding := _name_binding(sub)) is not None:
+                named, value = binding[0] == var, binding[1]
+            else:
+                continue
             if (
-                isinstance(sub, ast.Assign)
-                and any(isinstance(t, ast.Name) and t.id == var for t in sub.targets)
-                and isinstance(sub.value, ast.Call)
-                and _callee_name(sub.value.func) in DYNAMIC_BASE_CALLS
+                named
+                and isinstance(value, ast.Call)
+                and _callee_name(value.func) in DYNAMIC_BASE_CALLS
             ):
                 return True
         return False

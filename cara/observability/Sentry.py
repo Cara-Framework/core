@@ -108,22 +108,21 @@ def _init_sentry(
     )
 
 
-def set_request_user(user_id: Any, email: str | None = None) -> None:
-    """Attach a masked request identity when the optional SDK is installed."""
+def set_request_user(user_id: Any) -> None:
+    """Attach the request's user id when the optional SDK is installed.
+
+    The id is the ONLY identity an error report carries: no email, not even
+    a masked one (``j***@example.com`` still names a person on a one-person
+    domain), no IP (``send_default_pii=False``). An error tracker is told what
+    broke and for which account row, never who that account is.
+    """
     try:
         import sentry_sdk  # local: heavy optional dep
     except ImportError:
         return
 
-    payload: dict[str, str] = {"id": str(user_id)}
-    if email is not None:
-        if not isinstance(email, str):
-            raise TypeError("Sentry request email must be a string or None.")
-        local, separator, domain = email.partition("@")
-        if separator and local and domain:
-            payload["email"] = f"{local[0]}***@{domain}"
     try:
-        sentry_sdk.set_user(payload)
+        sentry_sdk.set_user({"id": str(user_id)})
     except (OSError, RuntimeError, AttributeError) as exc:
         _report_scope_failure("set_user", exc)
 

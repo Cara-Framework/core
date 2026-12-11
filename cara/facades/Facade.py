@@ -47,7 +47,11 @@ class Facade(type):
         try:
             application = builtins.app()
         except AttributeError:
-            # Logging must remain available while boot itself is failing.
+            # Logging must remain available while boot itself is failing —
+            # all of it: a scoped logger (``Log.with_context``, what every
+            # job's ``self.log`` is) as well as each level.
+            if cls.key == "logger" and attribute == "with_context":
+                return lambda **context: _FallbackContextualLogger(cls, context)
             if cls.key == "logger":
                 _fallback = logging.getLogger("cara.fallback")
                 if not _fallback.handlers:
@@ -155,3 +159,27 @@ class Facade(type):
         from cara.logging import Logger  # local: cycle with cara.logging
 
         return Logger(name=cls.key)
+
+
+class _FallbackContextualLogger:
+    """``Log.with_context(...)`` while boot is failing: every level of the
+    facade's fallback, each message led by its context (``key=value``), as
+    ``ContextualLogger`` leads it once booted."""
+
+    def __init__(self, facade: Any, context: dict[str, Any]) -> None:
+        self._facade = facade
+        self._context = dict(context)
+
+    def with_context(self, **context: Any) -> _FallbackContextualLogger:
+        return _FallbackContextualLogger(self._facade, {**self._context, **context})
+
+    def __getattr__(self, level: str) -> Any:
+        if level.startswith("_"):
+            raise AttributeError(level)
+        emit = getattr(self._facade, level)
+        prefix = " ".join(f"{key}={value}" for key, value in self._context.items())
+
+        def scoped(message: Any, *args: Any, **kwargs: Any) -> Any:
+            return emit(f"[{prefix}] {message}" if prefix else message, *args, **kwargs)
+
+        return scoped

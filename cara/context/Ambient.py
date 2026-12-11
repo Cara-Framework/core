@@ -33,6 +33,7 @@ class _Carrier:
     var: ContextVar
     encode: Callable[[Any], Any]
     decode: Callable[[Any], Any]
+    fresh: Callable[[], Any] | None = None
 
 
 class Ambient:
@@ -48,9 +49,15 @@ class Ambient:
         *,
         encode: Callable[[Any], Any],
         decode: Callable[[Any], Any],
+        fresh: Callable[[], Any] | None = None,
     ) -> None:
         """Declare ``var`` as carried under ``name``. Re-registering a name
-        with the same var is a no-op; another var under it is an error."""
+        with the same var is a no-op; another var under it is an error.
+
+        ``fresh`` is the value a unit consumed off the queue starts with when
+        its dispatcher held none: a carrier whose value the unit itself fills
+        in (and hands on to what it dispatches) needs one, or a worker that
+        nobody caused would have nowhere to keep it."""
         current = cls._carriers.get(name)
         if current is not None:
             if current.var is not var:
@@ -58,7 +65,7 @@ class Ambient:
             return
         if len(cls._carriers) >= _MAX_CARRIERS:
             raise ValueError("Too many ambient carriers.")
-        cls._carriers[name] = _Carrier(var=var, encode=encode, decode=decode)
+        cls._carriers[name] = _Carrier(var=var, encode=encode, decode=decode, fresh=fresh)
 
     @staticmethod
     def _framework_carriers() -> None:
@@ -101,10 +108,16 @@ class Ambient:
     @classmethod
     @contextlib.contextmanager
     def restored(cls, captured: Any) -> Iterator[None]:
-        """Set each carried var from ``captured`` for the block, then reset."""
+        """Set each carried var from ``captured`` for the block, then reset.
+
+        ``captured`` is a dict when the unit crossed a hop (a worker consumed
+        it): a carrier registered with ``fresh`` that did not arrive starts
+        from ``fresh()``. ``None`` is no hop (an inline dispatch): the block
+        keeps the caller's live values."""
         cls._framework_carriers()
         tokens: list[tuple[ContextVar, Any]] = []
         if isinstance(captured, dict):
+            restored: set[str] = set()
             for name, raw in captured.items():
                 carrier = cls._carriers.get(str(name))
                 if carrier is None:
@@ -120,6 +133,10 @@ class Ambient:
                     continue
                 if value is not None:
                     tokens.append((carrier.var, carrier.var.set(value)))
+                    restored.add(str(name))
+            for name, carrier in cls._carriers.items():
+                if carrier.fresh is not None and name not in restored:
+                    tokens.append((carrier.var, carrier.var.set(carrier.fresh())))
         try:
             yield
         finally:

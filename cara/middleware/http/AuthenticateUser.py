@@ -150,15 +150,15 @@ class AuthenticateUser(ShouldAuthenticate):
         request.jwt_claims = getattr(guard, "last_payload", None) or {}
 
         # Attach the resolved identity to Sentry's request-scoped scope
-        # so any downstream error arrives with user_id + masked email.
+        # so any downstream error arrives with the user's id, and nothing
+        # that names the person (``set_request_user``).
         # Wrapping in try is paranoid — set_request_user already
         # swallows missing-sdk + setter failures internally — but the
         # auth middleware must never fail a request because of
         # observability.
         try:
             set_request_user(
-                getattr(user, "id", None) or getattr(user, "public_id", None),
-                getattr(user, "email", None),
+                getattr(user, "id", None) or getattr(user, "public_id", None)
             )
             if successful_guard:
                 set_request_tag("auth_guard", successful_guard)
