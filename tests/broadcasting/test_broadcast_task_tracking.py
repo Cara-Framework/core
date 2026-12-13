@@ -1,8 +1,8 @@
 """Sync broadcast helpers must not leak / silently swallow tasks.
 
 When ``broadcast()`` / ``broadcast_event()`` are invoked from a sync
-context that happens to be inside a running event loop, they schedule
-the coroutine with ``loop.create_task``. asyncio only keeps a *weak*
+context on the socket loop itself (local delivery must run where the
+sockets live), they schedule the coroutine with ``loop.create_task``. asyncio only keeps a *weak*
 reference to tasks, so a discarded broadcast task could be garbage-
 collected mid-flight (the message vanishes) and any exception it raised
 was never retrieved (silently swallowed).
@@ -22,8 +22,17 @@ import pytest
 from cara.broadcasting import helpers
 
 
+@pytest.fixture(autouse=True)
+def _restore_socket_loop():
+    """Each test binds its own loop as the socket loop; unbind it after."""
+    previous = helpers._socket_loop
+    yield
+    helpers._socket_loop = previous
+
+
 @pytest.mark.asyncio
 async def test_scheduled_task_is_strongly_referenced_until_done() -> None:
+    helpers.bind_socket_loop(asyncio.get_running_loop())
     started = asyncio.Event()
     release = asyncio.Event()
 
@@ -44,6 +53,8 @@ async def test_scheduled_task_is_strongly_referenced_until_done() -> None:
 
 @pytest.mark.asyncio
 async def test_task_exception_is_logged_not_swallowed() -> None:
+    helpers.bind_socket_loop(asyncio.get_running_loop())
+
     async def _boom() -> None:
         raise ValueError("kaboom")
 

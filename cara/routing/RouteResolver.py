@@ -124,6 +124,14 @@ class RouteResolver:
             # No signature available, instantiate without args
             return controller_class()
 
+        # Postponed annotations (`from __future__ import annotations`) arrive
+        # as strings. Each is evaluated in the namespace of the module that
+        # defines ``__init__`` — what ``typing.get_type_hints`` does — so
+        # ``X | None`` becomes a union the container unwraps. Per parameter,
+        # so one name imported only under TYPE_CHECKING skips that parameter
+        # alone instead of every other dependency.
+        namespace = getattr(controller_class.__init__, "__globals__", {})
+
         # Resolve constructor parameters
         params = {}
         for param_name, param in sig.parameters.items():
@@ -136,13 +144,10 @@ class RouteResolver:
             if param_type == inspect.Parameter.empty:
                 continue
 
-            # Resolve string annotations caused by `from __future__ import annotations`
             if isinstance(param_type, str):
-                module = inspect.getmodule(controller_class)
-                if module is not None:
-                    param_type = module.__dict__.get(param_type, param_type)
-                # Still a string → cannot resolve, skip
-                if isinstance(param_type, str):
+                try:
+                    param_type = eval(param_type, namespace)  # noqa: S307
+                except NameError:
                     continue
 
             if hasattr(_container, "_unwrap_annotation"):

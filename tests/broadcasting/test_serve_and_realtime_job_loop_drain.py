@@ -1,7 +1,8 @@
 """A job's event loop must not end with its broadcasts still pending.
 
-A job's sync code only SCHEDULES its broadcast (``_run_or_schedule``), and
-``asyncio.run`` cancels what is left the moment the job returns. Live on
+A job's sync code hands its broadcast to the publishing loop
+(``_run_or_schedule``), and a process may exit the moment the job returns; a
+task left on the job's own loop ``asyncio.run`` cancels. Live on
 2026-11-09, a Redis subscriber on a tenant channel for 35 minutes: every
 door-side ``queued``, and 0 ``sent``, 0 ``confirmed``, 0 ``order.*`` from about
 60 tasks and 5 orders run by workers. Nothing logged it.
@@ -65,11 +66,37 @@ async def _job_that_returns_at_once() -> str:
     return "done"
 
 
-def test_the_control_a_bare_loop_really_does_lose_the_frame(backend, log):
-    # Without this the drain tests could pass on a backend that never loses one.
-    asyncio.run(_job_that_returns_at_once())
+def test_the_control_a_task_on_a_bare_loop_really_is_lost(backend, log):
+    # Without this the drain tests could pass on a backend that never loses one:
+    # a task left on a loop that ends is cancelled with it.
+    async def _job() -> None:
+        task = asyncio.get_running_loop().create_task(
+            helpers.broadcast_async("private-orders", "order.updated", {})
+        )
+        helpers._pending_broadcast_tasks.add(task)
+        task.add_done_callback(helpers._pending_broadcast_tasks.discard)
+
+    asyncio.run(_job())
     assert backend.frames == []
-    assert log.warning.called, "a frame lost to a loop that ended must be reported"
+
+
+def test_a_sync_frame_leaves_while_its_job_still_runs(backend):
+    # A job's sync body holds its loop for as long as it runs: a frame
+    # scheduled there waited for the job's end (a 28-second import said
+    # "started" as it finished, demo film 2026-12-13). Handed to the
+    # publishing loop, it is out while the body is still going.
+    seen_mid_job: list[list[str]] = []
+
+    async def _long_job() -> str:
+        helpers.broadcast("private-orders", "sync.run.started", {})
+        deadline = time.monotonic() + 5
+        while not backend.frames and time.monotonic() < deadline:
+            time.sleep(0.01)  # the job's blocking work: the loop never turns
+        seen_mid_job.append(list(backend.frames))
+        return "done"
+
+    assert JobProcessor._execute_async_job_with_timeout(_long_job, (), 10) == "done"
+    assert seen_mid_job == [["sync.run.started"]]
 
 
 def test_the_worker_entry_point_publishes_before_its_loop_ends(backend):

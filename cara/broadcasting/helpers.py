@@ -12,7 +12,9 @@ event loop should always use the ``_async`` versions.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import sys
+import threading
 from collections.abc import Awaitable, Sequence
 from typing import Any
 
@@ -62,12 +64,12 @@ async def broadcast_to_user_async(
 
 # ---------------------------------------------------------------------
 # Sync — only for the rare caller in a non-async context. Each helper
-# routes to the async implementation; if a loop is already running,
-# we schedule a task and return it (caller may `await` if they care
-# about completion). If no loop is running, we run-to-completion in a
-# fresh loop. We do NOT close the loop afterwards — closing tears
-# down per-loop Redis pools that other callers in this thread may
-# still be using.
+# routes to the async implementation. A sync caller with no loop in its
+# thread runs it to completion in a fresh loop (the loop is NOT closed
+# afterwards — closing tears down per-loop Redis pools that other
+# callers in this thread may still be using). A sync caller ON a running
+# loop is holding that loop: the frame goes to the process's publishing
+# loop (``_run_or_schedule``), never onto the loop it is blocking.
 # ---------------------------------------------------------------------
 # Strong refs to fire-and-forget broadcast tasks scheduled from a sync
 # entry-point inside a running loop. ``asyncio`` only weakly references
@@ -122,6 +124,32 @@ def bind_socket_loop(loop: asyncio.AbstractEventLoop) -> None:
     _socket_loop = loop
 
 
+#: The process's own publishing loop, on its own thread, for a process whose
+#: sockets have no loop yet (a queue worker, a CLI command): started by the
+#: first frame that needs it (``_publishing_loop``).
+_publish_loop: asyncio.AbstractEventLoop | None = None
+_publish_loop_lock = threading.Lock()
+
+#: Frames handed to another loop, with the loop that handed each over: the
+#: owner of an ending loop waits for its own (``drain_detached_tasks``).
+_handed_off: dict[concurrent.futures.Future, asyncio.AbstractEventLoop | None] = {}
+_handed_off_lock = threading.Lock()
+
+
+def _publishing_loop() -> asyncio.AbstractEventLoop:
+    """The process's publishing loop, started on first use."""
+    global _publish_loop
+    with _publish_loop_lock:
+        loop = _publish_loop
+        if loop is None or loop.is_closed():
+            loop = asyncio.new_event_loop()
+            threading.Thread(
+                target=loop.run_forever, name="cara-broadcast-loop", daemon=True
+            ).start()
+            _publish_loop = loop
+        return loop
+
+
 def _report_abandoned(count: int, category: str) -> None:
     """Say out loud that detached work died with its event loop."""
     try:
@@ -138,10 +166,12 @@ async def drain_detached_tasks(timeout: float = DETACHED_DRAIN_SECONDS) -> None:
     """Give this loop's detached broadcasts and listeners a bounded moment.
 
     For the OWNER of a loop that is about to end, only: ``asyncio.run``
-    cancels whatever is left when its coroutine returns, and a job's sync
-    code only ever schedules its broadcast, so a job that returned at once
-    published nothing (live, 2026-11-09: 0 ``order.updated``, 0 ``sent`` in
-    35 minutes). What outlasts ``timeout`` is cancelled and counted once.
+    cancels whatever is left when its coroutine returns, so a job that
+    returned at once published nothing (live, 2026-11-09: 0 ``order.updated``,
+    0 ``sent`` in 35 minutes). Its sync code's frames go to the publishing
+    loop, which goes on — but the process may not (a CLI command exits), so
+    those this loop handed over are waited for too. What outlasts ``timeout``
+    is cancelled and counted once.
     """
 
     def _still_running(loop: asyncio.AbstractEventLoop) -> set[asyncio.Task]:
@@ -149,17 +179,31 @@ async def drain_detached_tasks(timeout: float = DETACHED_DRAIN_SECONDS) -> None:
         tracked = [*pending_listener_tasks, *_pending_broadcast_tasks]
         return {t for t in tracked if t.get_loop() is loop and not t.done()}
 
+    def _handed_over(loop: asyncio.AbstractEventLoop) -> set[concurrent.futures.Future]:
+        # The frames this loop's sync code handed to the publishing loop: that
+        # loop goes on, but this process may not (a CLI command exits).
+        with _handed_off_lock:
+            return {f for f, origin in _handed_off.items() if origin is loop}
+
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
     # A listener can broadcast as it finishes, so look again after each wait.
-    while (pending := _still_running(loop)) and (left := deadline - loop.time()) > 0:
-        await asyncio.wait(pending, timeout=left, return_when=asyncio.ALL_COMPLETED)
-    if not pending:
+    while (
+        waits := {
+            *_still_running(loop),
+            *(asyncio.wrap_future(f) for f in _handed_over(loop)),
+        }
+    ) and (left := deadline - loop.time()) > 0:
+        await asyncio.wait(waits, timeout=left, return_when=asyncio.ALL_COMPLETED)
+    pending, handed = _still_running(loop), _handed_over(loop)
+    if not pending and not handed:
         return
     for task in pending:
         task.remove_done_callback(_handle_broadcast_task_exception)
         task.cancel()
-    _report_abandoned(len(pending), "cara.broadcasting")
+    for future in handed:
+        future.cancel()
+    _report_abandoned(len(pending) + len(handed), "cara.broadcasting")
 
 
 async def drained(awaitable: Awaitable[Any]) -> Any:
@@ -177,6 +221,10 @@ async def drained(awaitable: Awaitable[Any]) -> Any:
 
 
 def _handle_broadcast_future_exception(future: Any) -> None:
+    if future.cancelled():
+        # Only an ending loop's drain cancels a hand-off, and it has already
+        # counted it (``drain_detached_tasks``).
+        return
     try:
         future.result()
     except Exception as e:  # noqa: BLE001 — surfaced, never swallowed
@@ -202,6 +250,24 @@ def _socket_loop_for(current: asyncio.AbstractEventLoop | None):
     return home
 
 
+def _hand_off(
+    coro: Awaitable[None],
+    home: asyncio.AbstractEventLoop,
+    origin: asyncio.AbstractEventLoop | None,
+) -> None:
+    """Run ``coro`` on ``home``, remembered for ``origin``'s drain."""
+    future = asyncio.run_coroutine_threadsafe(coro, home)  # type: ignore[arg-type]
+    with _handed_off_lock:
+        _handed_off[future] = origin
+
+    def _settled(done: concurrent.futures.Future) -> None:
+        with _handed_off_lock:
+            _handed_off.pop(done, None)
+
+    future.add_done_callback(_settled)
+    future.add_done_callback(_handle_broadcast_future_exception)
+
+
 def _run_or_schedule(coro: Awaitable[None]) -> asyncio.Task | None:
     try:
         loop = asyncio.get_running_loop()
@@ -217,15 +283,25 @@ def _run_or_schedule(coro: Awaitable[None]) -> asyncio.Task | None:
     # lines). Handed off, it runs where the sockets live, in call order.
     home = _socket_loop_for(loop)
     if home is not None:
-        future = asyncio.run_coroutine_threadsafe(coro, home)  # type: ignore[arg-type]
-        future.add_done_callback(_handle_broadcast_future_exception)
+        _hand_off(coro, home, loop)
         return None
     if loop is None:
         # No running loop in this thread and no socket loop → block-and-run.
         return asyncio.run(coro)  # type: ignore[func-returns-value]
-    # Loop running → schedule. Caller may await the returned task; if they
-    # discard it, the strong ref + done-callback keep it alive and log any
-    # failure instead of letting it vanish or swallow the exception.
+    if loop is not _socket_loop:
+        # A SYNC CALLER ON A RUNNING LOOP IS HOLDING IT: a task scheduled
+        # there runs only at the caller's next await. A queue job's sync body
+        # is one long call on its job's loop, so every frame it sent waited
+        # for the job to end — a 28-second listing import said "started" as
+        # it finished, and its catalog filled at once (demo film,
+        # 2026-12-13). The process's publishing loop sends it now, in call
+        # order; the job loop's drain still waits for it before the loop ends.
+        _hand_off(coro, _publishing_loop(), loop)
+        return None
+    # On the socket loop itself → schedule: local delivery must run where the
+    # sockets live. Caller may await the returned task; if they discard it,
+    # the strong ref + done-callback keep it alive and log any failure
+    # instead of letting it vanish or swallow the exception.
     task = loop.create_task(coro)
     _pending_broadcast_tasks.add(task)
     task.add_done_callback(_pending_broadcast_tasks.discard)
