@@ -1,5 +1,7 @@
 """The PostgreSQL side of ``cara.eloquent.ReadSnapshot``: open a session in
-the block's snapshot, and begin a transaction that reads it.
+the block's snapshot, and begin a transaction that reads it — and begin a
+transaction at an isolation level (``begin_at``): the two BEGINs of a
+driver-managed transaction share one failure contract (``_begin``).
 
 A session is a pooled connection (its own pool permit, held by a twin
 ``PostgresConnection`` for the life of the block) in a ``REPEATABLE READ,
@@ -52,6 +54,7 @@ from collections.abc import Sequence
 from functools import partial
 from typing import Any
 
+from ..Isolation import Isolation
 from ..ReadSnapshot import SNAPSHOT_ID, BuildOrder
 
 _BEGIN = "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
@@ -200,10 +203,28 @@ def open_session(owner: Any, exported: str | None) -> tuple[Any, str | None, Any
 
 def begin_in_snapshot(connection: Any, exported: str) -> None:
     """Open ``connection``'s (driver-managed) transaction in the snapshot."""
+    _begin(connection, f"{_IN_TRANSACTION}; SET TRANSACTION SNAPSHOT %s", (exported,))
+
+
+def begin_at(connection: Any, isolation: Isolation) -> None:
+    """Open ``connection``'s (driver-managed) transaction at ``isolation``,
+    set before its first statement. The level is the transaction's own: it
+    ends with it, and the session default of the pooled connection is never
+    touched. ``isolation`` is an ``Isolation`` (the resolver refuses
+    anything else), so only its fixed spelling reaches the SQL."""
+    _begin(connection, f"SET TRANSACTION ISOLATION LEVEL {isolation.value}")
+
+
+def _begin(connection: Any, sql: str, params: tuple | None = None) -> None:
+    """The one failure contract of a driver-managed BEGIN: ``sql`` is the
+    transaction's first statement (psycopg2 sends ``BEGIN`` ahead of it);
+    when it fails, the transaction is rolled back and the connection is
+    back in autocommit before the error propagates. ``params`` None: no
+    ``%`` formatting."""
     connection.autocommit = False
     cursor = connection.cursor()
     try:
-        cursor.execute(f"{_IN_TRANSACTION}; SET TRANSACTION SNAPSHOT %s", (exported,))
+        cursor.execute(sql, params)
     except BaseException:
         with contextlib.suppress(Exception):
             connection.rollback()
@@ -232,4 +253,10 @@ def _release(holder: Any, connection: Any) -> None:
         holder.close_connection()
 
 
-__all__ = ["begin_in_snapshot", "build_relations", "lookup_keys", "open_session"]
+__all__ = [
+    "begin_at",
+    "begin_in_snapshot",
+    "build_relations",
+    "lookup_keys",
+    "open_session",
+]

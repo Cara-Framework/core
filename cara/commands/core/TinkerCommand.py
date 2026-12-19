@@ -7,6 +7,7 @@ This module provides a CLI command to start the interactive Tinker shell with en
 from __future__ import annotations
 
 import builtins
+import importlib
 import importlib.util
 import traceback
 
@@ -80,9 +81,9 @@ class TinkerCommand(CommandBase):
         try:
             # Handle different execution modes
             if execute:
-                return self._execute_single_command(execute)
+                return self._execute_single_command(execute, include)
             elif file:
-                return self._execute_file(file)
+                return self._execute_file(file, include)
             else:
                 self._start_interactive_shell(include)
         except Exception as e:
@@ -126,7 +127,7 @@ class TinkerCommand(CommandBase):
         except Exception as e:
             self.error(f"❌ Shell error: {e}")
 
-    def _execute_single_command(self, command: str):
+    def _execute_single_command(self, command: str, include: str | None = None):
         """Execute a single command and exit."""
 
         if self.option("verbose"):
@@ -137,6 +138,9 @@ class TinkerCommand(CommandBase):
 
         # Add enhanced features (always enabled)
         self._add_enhanced_features(shell)
+
+        if include:
+            self._include_modules(include.split(","), shell)
 
         repl = Repl(shell.namespace)
 
@@ -159,7 +163,7 @@ class TinkerCommand(CommandBase):
             self.error(f"❌ Command execution failed: {e}")
             return 1
 
-    def _execute_file(self, file_path: str):
+    def _execute_file(self, file_path: str, include: str | None = None):
         """Execute commands from a file."""
 
         if self.option("verbose"):
@@ -170,6 +174,9 @@ class TinkerCommand(CommandBase):
 
         # Add enhanced features (always enabled)
         self._add_enhanced_features(shell)
+
+        if include:
+            self._include_modules(include.split(","), shell)
 
         runner = ScriptRunner(shell)
 
@@ -239,8 +246,9 @@ class TinkerCommand(CommandBase):
                 continue
 
             try:
-                # Import module
-                module = __import__(module_name)
+                # The module itself: ``__import__("app.models")`` answers the
+                # top-level package ``app``, which was then bound as ``models``.
+                module = importlib.import_module(module_name)
 
                 # Add to namespace
                 shell.namespace[module_name.split(".")[-1]] = module

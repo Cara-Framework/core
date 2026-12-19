@@ -55,7 +55,7 @@ class StorageLinkCommand(CommandBase):
 
         if not links:
             self.error("× No storage links configured")
-            return
+            return 1
 
         # Show configuration
         self._show_link_config(links, force, relative)
@@ -68,6 +68,8 @@ class StorageLinkCommand(CommandBase):
 
         # Show summary
         self._show_summary(success_count, len(links))
+        if success_count < len(links):
+            return 1
 
     def _get_storage_links(self) -> dict:
         """Get storage link mappings (Laravel style)."""

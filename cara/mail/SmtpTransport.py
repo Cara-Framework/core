@@ -43,6 +43,7 @@ from email.message import Message
 from email.mime.base import MIMEBase
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
+from email.utils import formataddr, formatdate, make_msgid, parseaddr
 
 from cara.facades import Log
 from cara.mail.MailDeliveryOutcome import MailDeliveryOutcome
@@ -97,8 +98,9 @@ def build_alternative_message(
     always utf-8 (base64): an all-ASCII part would leave as 7bit, unwrapped,
     and a one-line HTML body runs past RFC 5321's 998-octet line cap.
 
-    ``headers`` are applied in order, each REPLACING a header of the same
-    name already present (``Reply-To`` included), never duplicating it;
+    ``Date`` and a ``Message-ID`` are always stamped. ``headers`` are
+    applied in order, each REPLACING a header of the same name already
+    present (``Reply-To``, ``Date``, ``Message-ID`` included), never duplicating it;
     an empty name or value is skipped. ``attachments`` are ``(filename,
     content, mime_type)`` text triples riding beside the alternative part.
     """
@@ -121,9 +123,17 @@ def build_alternative_message(
             message.attach(part)
     else:
         message = body
+    safe_from_email = strip_header_crlf(from_email)
     message["Subject"] = strip_header_crlf(subject)
-    message["From"] = f"{strip_header_crlf(from_name)} <{strip_header_crlf(from_email)}>"
+    # ``formataddr`` quotes a display name holding specials (a comma in
+    # "Synkronus, Inc."), so the header stays ONE mailbox on the wire.
+    message["From"] = formataddr((strip_header_crlf(from_name), safe_from_email))
     message["To"] = strip_header_crlf(to_email)
+    # RFC 5322 mandates Date; a Message-ID is stamped from the sender's
+    # domain. A caller's own header of either name replaces these below.
+    message["Date"] = formatdate(usegmt=True)
+    sender_domain = parseaddr(safe_from_email)[1].rpartition("@")[2]
+    message["Message-ID"] = make_msgid(domain=sender_domain or None)
     safe_reply_to = strip_header_crlf(reply_to).strip()
     if safe_reply_to:
         message["Reply-To"] = safe_reply_to

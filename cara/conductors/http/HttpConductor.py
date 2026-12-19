@@ -142,19 +142,16 @@ class HttpConductor:
             return await rp.through(route_middleware)(route_dispatch)
 
         final_response: Response | None = None
+        # A failure propagates untouched: the exception handler that consumes
+        # it (``ExceptionProvider``) is the one place it is logged, captured
+        # and answered. A log here as well put every 5xx in the log and the
+        # ERROR+ sinks twice, and its own ``status_code >= 500`` check turned
+        # an exception with ``status_code = None`` into a ``TypeError`` that
+        # replaced the real failure.
         try:
             final_response = await global_pipeline.through(global_middleware)(
                 full_handler
             )
-        except Exception as e:
-            # 4xx exceptions (not-found, validation, auth) are expected
-            # application behaviour — let the exception handler deal with
-            # logging at the appropriate level. Only log truly unexpected
-            # errors here to avoid noisy double-logging of 404s etc.
-            status = getattr(e, "status_code", 500)
-            if status >= 500:
-                Log.error("Error in HTTP connection: %s", e, exc_info=True)
-            raise
         finally:
             # CRITICAL: terminate middleware MUST run on every code path,
             # including the exception path. Previously the terminate

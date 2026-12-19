@@ -45,9 +45,23 @@ def test_the_same_resource_on_both_sides_is_that_resource():
     assert _schema("AResource(x).to_dict() if c else AResource(y).to_dict()") == _A
 
 
+# OpenAPI 3.0 ignores every key beside a ``$ref``: a nullable reference is
+# ``allOf`` + ``nullable``, or a generated client types it as never null.
+_NULLABLE_A = {"allOf": [_A], "nullable": True}
+
+
 def test_the_same_reference_nullable_on_one_side_is_nullable():
-    assert unify(_A, {**_A, "nullable": True}) == {**_A, "nullable": True}
-    assert unify({**_A, "nullable": True}, _A) == {**_A, "nullable": True}
+    assert unify(_A, _NULLABLE_A) == _NULLABLE_A
+    assert unify(_NULLABLE_A, _A) == _NULLABLE_A
+    assert unify(_NULLABLE_A, {"allOf": [_B], "nullable": True}) == {}
+
+
+def test_a_resource_or_none_is_a_nullable_reference_a_client_can_read():
+    # OrderResource.channel: ``ChannelReferenceResource(channel).to_dict() if
+    # channel is not None else None`` used to be ``{"$ref", "nullable"}``.
+    assert _schema("AResource(x).to_dict() if x is not None else None") == _NULLABLE_A
+    assert _schema("None if x is None else AResource(x).to_dict()") == _NULLABLE_A
+    assert _schema("x and AResource(x).to_dict() or None") == _NULLABLE_A
 
 
 def test_two_collections_of_different_resources_have_unknown_items():

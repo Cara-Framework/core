@@ -20,7 +20,14 @@ application's behalf, what a mistake costs. It never gets to.
 
 Subclasses supply: a ``name``, ``queue_names()``, and ``_truncate()``. They may
 override ``dlx_queue_names()``, ``canonical_dlx()``, ``db_confirm_message()``,
-``_extra_cache_steps()`` and ``_extra_db_steps()``.
+``_extra_cache_steps()`` and ``_extra_db_steps()``. ``--kill-workers`` and
+``--dlx`` run only when the application names its own command for them
+(``worker_stop_process()``, ``topology_rebuild_process()``): the framework
+neither pattern-kills processes nor declares queues on an application's behalf.
+
+Every step succeeds or raises. A step that fails stops the reset before the
+next one: a ``--db`` wipe after a purge that never reached the broker left
+the old messages to run against new rows that reuse the old ids.
 
 This class has no ``name`` and is never decorated, so command discovery cannot
 register it: only the application's concrete subclass reaches the CLI.
@@ -37,18 +44,16 @@ from cara.configuration import (
     local_environment_refusal,
 )
 from cara.facades import Cache, Log
-from cara.queues import DEAD_LETTER_EXCHANGE
-from cara.support import Process, Sleep
+from cara.queues import DEAD_LETTER_EXCHANGE, DEAD_LETTER_QUEUE
+from cara.support import Process
 
 try:
     import pika
 except ImportError:  # pragma: no cover - exercised only without the extra
     pika = None  # type: ignore[assignment]
 
-try:
-    import redis
-except ImportError:  # pragma: no cover - exercised only without the extra
-    redis = None  # type: ignore[assignment]
+#: AMQP reply code of a queue the broker does not have.
+_NOT_FOUND = 404
 
 
 class DevResetCommand(CommandBase):
@@ -73,12 +78,12 @@ class DevResetCommand(CommandBase):
         },
         {
             "name": "--dlx",
-            "help": "Drop bound queues so the next publisher re-declares canonical args",
+            "help": "Drop the canonical queues and re-declare them with canonical args",
             "is_flag": True,
         },
         {
             "name": "--kill-workers",
-            "help": "Also stop running worker processes first",
+            "help": "Also stop this checkout's worker processes first",
             "is_flag": True,
         },
         {
@@ -88,11 +93,8 @@ class DevResetCommand(CommandBase):
         },
     ]
 
-    #: Process command-line fragments matched when ``--kill-workers`` is given.
-    WORKER_PROCESS_PATTERNS: tuple[str, ...] = ("queue:work", "schedule:work")
-
-    #: Seconds a worker gets to finish its current job before SIGKILL.
-    WORKER_DRAIN_SECONDS: int = 4
+    #: Wall-clock seconds the application's stop / rebuild command may take.
+    PROCESS_TIMEOUT_SECONDS: int = 600
 
     #: ``APP_ENV`` values beyond ``LOCAL_ENVIRONMENTS`` a product explicitly
     #: allows (e.g. a CI lane on a throwaway database). Empty by default: the
@@ -133,11 +135,26 @@ class DevResetCommand(CommandBase):
             if not yes:
                 self.warning(self.db_confirm_message())
                 return 1
+        # Both flags need the application's own command; refused before any
+        # step, so a run never stops half-way for want of one.
+        if kill_workers and self.worker_stop_process() is None:
+            self.error(
+                "Refusing dev:reset --kill-workers: this application names no "
+                "command that stops exactly its own workers."
+            )
+            return 1
+        if dlx and self.topology_rebuild_process() is None:
+            self.error(
+                "Refusing dev:reset --dlx: this application names no command "
+                "that re-declares the queues --dlx deletes."
+            )
+            return 1
 
-        # Workers first: anything below is undone by a live consumer.
+        # Workers first: anything below is undone by a live consumer. Each
+        # step raises on failure, so nothing after a failed step runs.
         if kill_workers:
             self._kill_workers()
-            steps_run.append("workers killed")
+            steps_run.append("workers stopped")
 
         if not keep_cache:
             self._flush_cache()
@@ -149,7 +166,7 @@ class DevResetCommand(CommandBase):
 
         if dlx:
             self._rebuild_dlx_queues()
-            steps_run.append("DLX queues rebuilt")
+            steps_run.append("queues re-declared")
 
         if db:
             steps_run.extend(self._run_db_steps())
@@ -184,8 +201,28 @@ class DevResetCommand(CommandBase):
         raise NotImplementedError
 
     def dlx_queue_names(self) -> set[str]:
-        """Queues ``--dlx`` drops so the next publisher redeclares them."""
+        """Queues ``--dlx`` drops before ``topology_rebuild_process`` re-declares them."""
         return set(self.queue_names())
+
+    def worker_stop_process(self) -> Process | None:
+        """The application's command that stops exactly its own workers.
+
+        It must match each worker by its exact argv and working directory and
+        fail (non-zero) when one survives. ``None`` (the default) refuses
+        ``--kill-workers``: the framework's former ``pkill -f queue:work`` was
+        machine-wide (every worktree, every product on the host) and missed
+        any role it had no pattern for.
+        """
+        return None
+
+    def topology_rebuild_process(self) -> Process | None:
+        """The application's command that re-declares the queues ``--dlx`` deletes.
+
+        Its topology reconciler, under the broker identity allowed to declare.
+        Nothing at runtime re-declares a deleted queue (publishers and workers
+        declare passively), so ``None`` (the default) refuses ``--dlx``.
+        """
+        return None
 
     def canonical_dlx(self) -> str:
         """The dead-letter exchange name reported after a ``--dlx`` rebuild."""
@@ -232,108 +269,102 @@ class DevResetCommand(CommandBase):
         return [*before, self.truncate_label(), *self._extra_db_steps()]
 
     def _flush_cache(self) -> None:
-        """Flush the cache store so idempotency keys cannot leak across runs."""
-        try:
-            Cache.flush()
-            self.line("  • Cache.flush() OK")
-        except Exception as exc:  # falls back to raw redis below
-            Log.warning(
-                "[dev:reset] Cache.flush failed: %s; trying raw redis",
-                exc,
-                category="command",
-            )
-            self._flush_redis_raw()
+        """Flush the cache store so idempotency keys cannot leak across runs.
+
+        A failed flush raises. It used to fall back to a raw ``FLUSHDB`` whose
+        own failure was only a warning, and the run reported "cache flushed".
+        """
+        Cache.flush()
+        self.line("  • Cache.flush() OK")
         self._extra_cache_steps()
 
-    def _flush_redis_raw(self) -> None:
-        if redis is None:  # pragma: no cover - exercised only without the extra
-            self.warning("  • redis flush skipped: the redis client is not installed")
-            return
-        try:
-            client = redis.Redis(
-                host=config("cache.drivers.redis.host", "127.0.0.1"),
-                port=int(config("cache.drivers.redis.port", 6379)),
-                password=config("cache.drivers.redis.password") or None,
-                db=int(config("cache.drivers.redis.db", 0)),
-            )
-            client.flushdb()
-            self.line("  • redis FLUSHDB OK")
-        except Exception as exc:  # reported to the operator
-            self.warning(f"  • redis flush failed: {exc}")
-
     def _purge_queues(self) -> None:
-        """Empty every queue the application declares.
+        """Empty every queue the application declares, and the dead-letter queue.
 
         A management connection rather than a shelled-out broker CLI, so this
-        never depends on what is on PATH.
+        never depends on what is on PATH. A queue the broker does not have
+        holds nothing to purge; any other refusal raises.
         """
-        connection = self._open_broker()
-        if connection is None:
-            return
+        connection = self._open_broker(
+            "the queues were not purged",
+            "Start the broker and run dev:reset, or dev:reset --keep-queues to "
+            "leave the queues as they are.",
+        )
         try:
             channel = connection.channel()
-            queue_names = set(self.queue_names())
+            queue_names = set(self.queue_names()) | {DEAD_LETTER_QUEUE}
             purged = 0
             for name in sorted(queue_names):
                 try:
                     channel.queue_purge(queue=name)
                     purged += 1
-                except Exception as exc:  # a missing queue is fine
-                    Log.debug("Could not purge queue %s: %s", name, exc, category="reset")
-                    channel = connection.channel()  # a 404 closed the channel
+                except pika.exceptions.ChannelClosedByBroker as exc:
+                    if exc.reply_code != _NOT_FOUND:
+                        raise
+                    channel = connection.channel()  # the 404 closed the channel
             self.line(f"  • queues purged: {purged}/{len(queue_names)}")
         finally:
             self._close_broker(connection)
 
     def _rebuild_dlx_queues(self) -> None:
-        """Drop bound queues so the next publisher redeclares canonical args.
+        """Drop the canonical queues and re-declare them with canonical args.
 
         Fixes ``PRECONDITION_FAILED - inequivalent arg`` after a topology
-        change. Loses in-flight messages, which is why it is opt-in.
+        change. Loses in-flight messages, which is why it is opt-in. The
+        re-declare is the application's topology command: nothing at runtime
+        declares a deleted queue again.
         """
-        connection = self._open_broker()
-        if connection is None:
-            return
+        connection = self._open_broker(
+            "the queues were not dropped or re-declared",
+            "Start the broker and run dev:reset --dlx.",
+        )
         try:
-            rebuilt = 0
+            dropped = 0
             for name in sorted(self.dlx_queue_names()):
                 channel = connection.channel()
                 try:
                     channel.queue_delete(queue=name, if_unused=False, if_empty=False)
-                    rebuilt += 1
-                except Exception as exc:  # a missing queue is fine
-                    Log.debug(
-                        "Could not delete queue %s: %s", name, exc, category="reset"
-                    )
-            self.line(
-                f"  • DLX-mismatched queues dropped: {rebuilt} "
-                f"(canonical DLX: {self.canonical_dlx()})"
-            )
+                    dropped += 1
+                except pika.exceptions.ChannelClosedByBroker as exc:
+                    if exc.reply_code != _NOT_FOUND:
+                        raise
+            self.line(f"  • queues dropped: {dropped}")
         finally:
             self._close_broker(connection)
+        self._run_application_process(self.topology_rebuild_process())
+        self.line(f"  • queues re-declared (canonical DLX: {self.canonical_dlx()})")
 
     def _kill_workers(self) -> None:
-        """Two-phase SIGTERM → SIGKILL so a worker can drain its current job."""
-        try:
-            for pattern in self.WORKER_PROCESS_PATTERNS:
-                Process.command(["pkill", "-TERM", "-f", pattern]).timeout(600).run()
-            Sleep.for_(self.WORKER_DRAIN_SECONDS).seconds()
-            for pattern in self.WORKER_PROCESS_PATTERNS:
-                Process.command(["pkill", "-KILL", "-f", pattern]).timeout(600).run()
-            self.line(f"  • {' / '.join(self.WORKER_PROCESS_PATTERNS)} processes stopped")
-        except Exception as exc:  # reported to the operator
-            self.warning(f"  • pkill failed: {exc}")
+        """Stop exactly this application's workers through its own command."""
+        self._run_application_process(self.worker_stop_process())
+        self.line("  • workers stopped")
+
+    def _run_application_process(self, process: Process) -> None:
+        """Run an application command; its output is shown, a failure raises."""
+        result = process.timeout(self.PROCESS_TIMEOUT_SECONDS).must_run()
+        for row in result.output().splitlines():
+            self.line(f"    {row}")
 
     # ── broker plumbing ───────────────────────────────────────────────
-    def _open_broker(self) -> Any | None:
+    def _open_broker(self, not_done: str, remedy: str) -> Any:
+        """A management connection; no broker is a failed step, not a skip.
+
+        The error says what this step did not do and how to finish it, and
+        nothing about the steps around it: ``handle()`` is also the tail of
+        other commands (``dev:snapshot restore`` runs it after its own
+        restore), where a flag of this command or "nothing ran" would be
+        wrong.
+        """
         if pika is None:  # pragma: no cover - exercised only without the extra
-            self.warning("  • AMQP step skipped: pika is not installed")
-            return None
+            raise RuntimeError(
+                f"dev:reset needs pika to reach the broker: {not_done}. {remedy}"
+            )
         try:
             return pika.BlockingConnection(self._pika_params())
-        except Exception as exc:  # reported to the operator
-            self.warning(f"  • AMQP connect failed: {exc}")
-            return None
+        except pika.exceptions.AMQPConnectionError as exc:
+            raise RuntimeError(
+                f"AMQP connect failed ({exc!r}): {not_done}. {remedy}"
+            ) from exc
 
     @staticmethod
     def _close_broker(connection: Any) -> None:

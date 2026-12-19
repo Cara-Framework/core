@@ -13,7 +13,7 @@ here, and a model's columns read as empty.
 
 from __future__ import annotations
 
-from ...schema import Schema
+from ..Schema import Schema
 from ..Table import Table
 
 

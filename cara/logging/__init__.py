@@ -18,6 +18,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "SlackChannel": (".channels", "SlackChannel"),
     "install_cara_loggers": (".PythonLoggerAdapter", "install_cara_loggers"),
     "per_process_sink": (".ChannelConfigurator", "per_process_sink"),
+    "resolve_log_level": (".ChannelConfigurator", "resolve_log_level"),
 }
 
 __all__ = [
@@ -36,6 +37,7 @@ __all__ = [
     "SlackChannel",
     "install_cara_loggers",
     "per_process_sink",
+    "resolve_log_level",
 ]
 
 _install_lazy_exports(__name__, _LAZY_EXPORTS)

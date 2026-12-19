@@ -120,8 +120,11 @@ def best_effort_ctx(
     except KeyboardInterrupt, SystemExit:
         raise
     except Exception as e:
-        msg = f"[best_effort] {label or 'block'} failed: {e}"
-        getattr(_log_facade(), log_level)(msg, category=category)
+        # The exception's class and traceback, as the decorator logs them: a
+        # bare ``str(e)`` of ``KeyError('tenant_id')`` read ``'tenant_id'``
+        # with no type and no line to find.
+        msg = f"[best_effort] {label or 'block'} failed: {type(e).__name__}: {e}"
+        getattr(_log_facade(), log_level)(msg, category=category, exc_info=True)
 
 
 __all__ = ["best_effort", "best_effort_ctx"]

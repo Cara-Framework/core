@@ -18,7 +18,7 @@ import os
 import re
 import threading
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 from cara.cache.codecs import JsonCacheCodec
@@ -377,6 +377,20 @@ class FileCacheDriver(CacheContract):
         misses, exactly as it does on the production driver, instead of
         answering an int no Redis deployment would ever return.
         """
+        return self._add_to_counter(key, amount, ttl, seed=lambda: 0)
+
+    def stamp(self, key: str, amount: int, ttl: int) -> int:
+        """Advance a version stamp; see ``CacheContract.stamp``.
+
+        A missing stamp is seeded from the clock in microseconds, as the Redis
+        driver seeds it from TIME, so an expired or forgotten stamp never comes
+        back to a number an earlier life of it reached.
+        """
+        return self._add_to_counter(key, amount, ttl, seed=lambda: time.time_ns() // 1000)
+
+    def _add_to_counter(
+        self, key: str, amount: int, ttl: int | None, *, seed: Callable[[], int]
+    ) -> int:
         if isinstance(amount, bool) or not isinstance(amount, int):
             raise TypeError("Cache counter amount must be an integer")
         if ttl is None:
@@ -397,7 +411,7 @@ class FileCacheDriver(CacheContract):
                 raise CacheConfigurationException(
                     f"Cache counter '{key}' contains a non-integer value"
                 )
-            new_val = (0 if is_new else current) + amount
+            new_val = (seed() if is_new else current) + amount
             # Redis INCRBY semantics: ``ttl`` applies on creation (or to
             # a key that lost its expiry) — re-passing it on every hit
             # reset the expiry window, so a fixed-window counter under

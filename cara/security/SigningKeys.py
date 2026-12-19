@@ -41,7 +41,17 @@ def require_signing_keyring(
     is deliberately separate so rotation is an explicit two-step operation:
     add the old active key to the previous map, then replace the active id/key.
     """
-    key_id = str(active_key_id or "").strip()
+    if active_key_id is not None and not isinstance(active_key_id, str):
+        # A key id is a name, never a number: ``env()``'s auto-cast turns
+        # ``01`` into ``1`` and ``0`` into ``0`` (falsy), so a stringified id
+        # signs under a name the operator never wrote, and the rotation map
+        # (JSON keys, never cast) cannot verify it. Read it with
+        # ``env(..., cast=False)``.
+        raise RuntimeError(
+            "QUEUE_SIGNING_KEY_ID must be read as text "
+            f"(got {type(active_key_id).__name__}); use env(..., cast=False)."
+        )
+    key_id = (active_key_id or "").strip()
     if not _KEY_ID_PATTERN.fullmatch(key_id):
         raise RuntimeError(
             "QUEUE_SIGNING_KEY_ID must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$."

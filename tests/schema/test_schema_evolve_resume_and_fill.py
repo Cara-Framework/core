@@ -19,13 +19,13 @@ from cara.schema import (
     LOCKING,
     LiveSchema,
     Operation,
+    add_column,
     as_dict,
     from_dict,
     plan,
     plan_id,
     sort_operations,
 )
-from cara.schema.Planner import _add_column
 
 _APPLY_MODULE = importlib.import_module("cara.commands.core.SchemaApplyCommand")
 _ROLLBACK_MODULE = importlib.import_module("cara.commands.core.SchemaRollbackCommand")
@@ -385,7 +385,7 @@ def test_a_new_column_still_precedes_a_function_now_that_both_are_additive():
 )
 def test_a_limited_fill_cannot_tighten_to_not_null(columns):
     with pytest.raises(SchemaPlanRefused, match="where="):
-        _add_column("sales_order", "filled", columns)
+        add_column("sales_order", "filled", columns)
 
 
 def test_an_index_keeps_its_concurrently_advice_and_a_function_is_lock_free():

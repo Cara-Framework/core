@@ -160,47 +160,63 @@ class RouteGeneratorCommand(CommandBase):
             self.success("✅ All route definitions are valid!")
             return 0
 
-        # Step 5: Generate routes by type
-        generated_files = []
+        # Step 5: Render and check EVERY artifact of every type before any is
+        # written. Shards, their aggregator and the other types are one route
+        # set: written one at a time, a shard that failed to compile (or an
+        # existing file not to be overwritten) left the new shards beside the
+        # old aggregator and the old shards, a route set nobody generated.
+        rendered: list[tuple[str, list[dict], dict[str, str]]] = []
         for route_type in route_types:
             try:
                 type_data = self._filter_routes_by_type(route_data, route_type)
                 if not type_data:
                     self.info(f"⚠️  No {route_type} routes found")
                     continue
-
                 artifacts = self._generate_route_artifacts(type_data, route_type)
-                wrote_all = True
+            except Exception as e:
+                self.error(f"❌ Failed to generate {route_type} routes: {e}")
+                if self.option("verbose"):
+                    self.error(f"Stack trace: {traceback.format_exc()}")
+                return 1
+            for content in artifacts.values():
+                if not self._validate_generated_syntax(content):
+                    return 1
+            rendered.append((route_type, type_data, artifacts))
+
+        if self.option("dry"):
+            for route_type, type_data, artifacts in rendered:
                 for output_file, content in artifacts.items():
-                    if not self._validate_generated_syntax(content):
-                        return 1
+                    self._show_dry_run(output_file, content, type_data, route_type)
+            return 0
 
-                    if self.option("dry"):
-                        self._show_dry_run(
-                            output_file,
-                            content,
-                            type_data,
-                            route_type,
-                        )
-                    else:
-                        if self._write_routes_file_safe(output_file, content):
-                            generated_files.append(output_file)
-                        else:
-                            wrote_all = False
+        if not self.option("overwrite"):
+            existing = [
+                output_file
+                for _, _, artifacts in rendered
+                for output_file in artifacts
+                if (Path(paths("base")) / output_file).exists()
+            ]
+            if existing:
+                for output_file in existing:
+                    self.warning(f"⚠️  File already exists: {output_file}")
+                self.info("💡 Use --overwrite to overwrite existing file")
+                self.info("Nothing was written.")
+                return 0
 
-                if not self.option("dry") and wrote_all:
-                    self._remove_stale_route_shards(
-                        route_type,
-                        keep=set(artifacts),
-                    )
-
+        generated_files = []
+        for route_type, _, artifacts in rendered:
+            try:
+                for output_file, content in artifacts.items():
+                    self._write_routes_file_safe(output_file, content)
+                    generated_files.append(output_file)
+                self._remove_stale_route_shards(route_type, keep=set(artifacts))
             except Exception as e:
                 self.error(f"❌ Failed to generate {route_type} routes: {e}")
                 if self.option("verbose"):
                     self.error(f"Stack trace: {traceback.format_exc()}")
                 return 1
 
-        if not self.option("dry") and generated_files:
+        if generated_files:
             self.success(f"✅ Generated {len(generated_files)} route files:")
             for file in generated_files:
                 self.info(f"  📄 {file}")
@@ -291,23 +307,30 @@ class RouteGeneratorCommand(CommandBase):
             self.info("=" * 60)
 
     def _write_routes_file_safe(self, output_file: str, content: str) -> bool:
-        """Write routes file with backup and rollback support."""
-        output_path = Path(paths("base")) / output_file
+        """Write routes file with backup and rollback support.
 
-        # Create backup if file exists
-        if output_path.exists() and self.option("backup"):
-            self.backup_file = output_path.with_suffix(".py.backup")
-            try:
-                shutil.copy2(output_path, self.backup_file)
-                self.info(f"📦 Backup created: {self.backup_file}")
-            except Exception as e:
-                self.warning(f"⚠️  Could not create backup: {e}")
+        The backup belongs to THIS file: kept on the instance, a later file
+        with no backup of its own was "rolled back" with the previous file's.
+        """
+        output_path = Path(paths("base")) / output_file
+        backup_file = None
 
         # Check if file exists and not overwrited
         if output_path.exists() and not self.option("overwrite"):
             self.warning(f"⚠️  File already exists: {output_file}")
             self.info("💡 Use --overwrite to overwrite existing file")
             return False
+
+        # Create backup if file exists
+        if output_path.exists() and self.option("backup"):
+            backup_file = output_path.with_suffix(".py.backup")
+            try:
+                shutil.copy2(output_path, backup_file)
+                self.backup_file = backup_file
+                self.info(f"📦 Backup created: {backup_file}")
+            except Exception as e:
+                backup_file = None
+                self.warning(f"⚠️  Could not create backup: {e}")
 
         # Create directory if needed
         output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -336,8 +359,8 @@ class RouteGeneratorCommand(CommandBase):
                 self.success("✅ Routes generated successfully!")
                 self.info(f"📁 Location: {output_file}")
 
-                if self.backup_file:
-                    self.info(f"📦 Backup available: {self.backup_file}")
+                if backup_file:
+                    self.info(f"📦 Backup available: {backup_file}")
 
                 self._show_usage_tips()
                 return True
@@ -348,9 +371,9 @@ class RouteGeneratorCommand(CommandBase):
 
         except Exception as e:
             # Rollback if we have a backup
-            if self.backup_file and self.backup_file.exists():
+            if backup_file and backup_file.exists():
                 try:
-                    shutil.copy2(self.backup_file, output_path)
+                    shutil.copy2(backup_file, output_path)
                     self.info("🔄 Rolled back to backup file")
                 except OSError, RuntimeError, AttributeError, ConnectionError:
                     pass

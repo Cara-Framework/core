@@ -14,6 +14,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from cara.support import escape_log_controls, format_log_message
+
 from .LogRecord import LogRecord
 
 
@@ -41,12 +43,9 @@ class LogFake:
         category: str | None,
         **extra: Any,
     ) -> None:
-        text = str(message)
-        if args:
-            try:
-                text = text % args
-            except TypeError, ValueError:
-                text = f"{text} {' '.join(str(a) for a in args)}"
+        # The real logger's own interpolation, so a test sees the line as
+        # written: arguments rendered, their control characters escaped.
+        text = format_log_message(str(message), args)
         self.records.append(
             LogRecord(
                 level=level,
@@ -233,28 +232,35 @@ class _FakeContextualLogger:
 
     def __init__(self, parent: LogFake, context: dict) -> None:
         self._parent = parent
+        # Escaped like the real logger's context, and appended AFTER the
+        # message is interpolated (a context value is data, not template).
         self._suffix = (
-            " ".join(f"[{k}={v}]" for k, v in context.items()) if context else ""
+            " ".join(
+                f"[{escape_log_controls(str(k))}={escape_log_controls(str(v))}]"
+                for k, v in context.items()
+            )
+            if context
+            else ""
         )
 
-    def _fmt(self, message: Any) -> str:
-        text = str(message)
+    def _fmt(self, message: Any, args: tuple[Any, ...]) -> str:
+        text = format_log_message(str(message), args)
         return f"{text} {self._suffix}" if self._suffix else text
 
     def debug(self, message: Any, *args: Any, **kwargs: Any) -> None:
-        self._parent.debug(self._fmt(message), *args, **kwargs)
+        self._parent.debug(self._fmt(message, args), **kwargs)
 
     def info(self, message: Any, *args: Any, **kwargs: Any) -> None:
-        self._parent.info(self._fmt(message), *args, **kwargs)
+        self._parent.info(self._fmt(message, args), **kwargs)
 
     def warning(self, message: Any, *args: Any, **kwargs: Any) -> None:
-        self._parent.warning(self._fmt(message), *args, **kwargs)
+        self._parent.warning(self._fmt(message, args), **kwargs)
 
     def error(self, message: Any, *args: Any, **kwargs: Any) -> None:
-        self._parent.error(self._fmt(message), *args, **kwargs)
+        self._parent.error(self._fmt(message, args), **kwargs)
 
     def critical(self, message: Any, *args: Any, **kwargs: Any) -> None:
-        self._parent.critical(self._fmt(message), *args, **kwargs)
+        self._parent.critical(self._fmt(message, args), **kwargs)
 
     def exception(self, message: Any, *args: Any, **kwargs: Any) -> None:
-        self._parent.exception(self._fmt(message), *args, **kwargs)
+        self._parent.exception(self._fmt(message, args), **kwargs)

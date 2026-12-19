@@ -11,10 +11,13 @@ from cara.validation.rules.BaseRule import BaseRule
 
 class IpRule(BaseRule):
     def validate(self, field: str, value: Any, params: dict[str, Any]) -> bool:
-        if value is None:
+        # Strings only, and no IPv6 scope id (``fe80::1%eth0``): Python
+        # accepts any text after ``%`` — a newline included — while
+        # Laravel's ``filter_var(FILTER_VALIDATE_IP)`` refuses the form.
+        if not isinstance(value, str) or "%" in value:
             return False
         try:
-            ipaddress.ip_address(str(value))
+            ipaddress.ip_address(value)
             return True
         except ValueError:
             return False

@@ -76,8 +76,11 @@ def test_a_matching_width_is_not_replanned():
 
 def test_a_wider_live_column_is_left_alone():
     """Lenient in the safe direction, exactly like the text and integer rules:
-    a database column with MORE room than the model asks for loses nothing."""
-    operations, refusals, _ = plan([_model(12, 2)], _live(20, 18))
+    a database column with MORE room than the model asks for loses nothing.
+    More room means both widths: numeric(20,4) keeps more decimals AND more
+    integer digits than decimal(12,2). (A numeric(20,18) is not wider — it
+    holds 2 integer digits against the model's 10.)"""
+    operations, refusals, _ = plan([_model(12, 2)], _live(20, 4))
 
     assert operations == [] and refusals == []
 

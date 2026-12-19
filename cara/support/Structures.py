@@ -68,6 +68,10 @@ def _parent_is_none(dotted, dotty_key: str) -> bool:
     return False
 
 
+#: ``data_get``'s default when the question is whether a key exists at all.
+_ABSENT = object()
+
+
 def data_set(dictionary, key, value, overwrite=True):
     """
     Set dictionary value at key using nested notation. Values are overridden by default but this
@@ -85,7 +89,9 @@ def data_set(dictionary, key, value, overwrite=True):
     """
     if "*" in key:
         raise InvalidArgumentException("You cannot set values with wildcards *")
-    if not overwrite and data_get(dictionary, key):
-        return
+    # "Exists" is presence, not truthiness: an existing 0, "" or False was
+    # overwritten, and a kept value returned None instead of the dictionary.
+    if not overwrite and data_get(dictionary, key, _ABSENT) is not _ABSENT:
+        return dictionary
     data(dictionary)[key] = value
     return dictionary

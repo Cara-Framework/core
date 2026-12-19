@@ -21,8 +21,11 @@ class {{ class_name }}(Trackable, ShouldQueue, Queueable):
     def __init__(self):
         super().__init__()
         # Initialize job properties here
-        self.queue = "default"  # Queue name
-        self.priority = "normal"  # Priority: critical, high, normal, low
+        # Queue: one of this application's canonical queues (the queue names
+        # in config "queue.queue_routing_rules"). Left unset, dispatch refuses
+        # the job: "AMQP jobs must declare an explicit canonical queue."
+        # self.queue = "<canonical queue>"
+        self.priority = "default"  # Priority: critical, high, default, low
         
     async def handle(self):
         """

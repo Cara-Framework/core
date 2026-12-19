@@ -50,10 +50,10 @@ class MakePolicyCommand(CommandBase):
             policy_info = self._prepare_policy_info(name, model)
         except InvalidArgumentException as e:
             self.error(f"❌ {e}")
-            return
+            return 1
 
         if self._check_existing_file(policy_info):
-            return
+            return 1
 
         if self.option("dry"):
             self._show_dry_run(policy_info)
@@ -63,6 +63,7 @@ class MakePolicyCommand(CommandBase):
             self._generate_policy(policy_info)
         except Exception as e:
             self.error(f"❌ Failed to generate policy: {e}")
+            return 1
 
     def _prepare_policy_info(self, name: str, model: str | None = None) -> dict:
         """Prepare policy information."""

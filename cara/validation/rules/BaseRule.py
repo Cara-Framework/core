@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from cara.exceptions import ConfigurationException
 from cara.validation.contracts import Rule
 from cara.validation.MessageFormatter import MessageFormatter
 
@@ -42,6 +43,24 @@ class BaseRule(Rule):
             else:
                 return False
         return True
+
+    @staticmethod
+    def referenced(params: dict[str, Any], rule: str, reference: str) -> Any:
+        """The payload value of the field a cross-field rule refers to.
+
+        A reference is a top-level field name: the payload is read at its
+        top level only. A path (``items.*.type``, ``range.start``) used to
+        be looked up as a top-level key, found absent and read as "not
+        sent", so the rule passed every value. Resolving a path relative to
+        the validated element is a capability no door uses; a declaration
+        the rule cannot honour is a broken rule and raises.
+        """
+        if "." in reference or "*" in reference:
+            raise ConfigurationException(
+                f"Rule '{rule}' refers to '{reference}': a cross-field "
+                "reference must be a top-level field name, not a path."
+            )
+        return params.get("_data", {}).get(reference)
 
     @staticmethod
     def as_number(raw: Any) -> int | float | None:

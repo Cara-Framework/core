@@ -15,7 +15,7 @@ import pytest
 
 from cara.middleware.ws import Throttle
 
-_ws_module = sys.modules["cara.middleware.ws.Throttle"]
+_trusted_proxies = sys.modules["cara.security.TrustedProxies"]
 _PROXY = "10.0.0.2"
 
 
@@ -28,7 +28,7 @@ class _Socket:
 @pytest.fixture(autouse=True)
 def only_the_proxy_is_trusted(monkeypatch):
     monkeypatch.setattr(
-        _ws_module, "_is_trusted_proxy", lambda address: address == _PROXY
+        _trusted_proxies, "is_trusted_proxy", lambda address: address == _PROXY
     )
 
 

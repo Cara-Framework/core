@@ -10,6 +10,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "MigrationFileManager": (".MigrationFileManager", "MigrationFileManager"),
     "MigrationGenerator": (".MigrationGenerator", "MigrationGenerator"),
     "MigrationTracker": (".MigrationTracker", "MigrationTracker"),
+    "ModelDeclarationRefused": (".ModelDeclarationRefused", "ModelDeclarationRefused"),
     "ModelDiscoverer": (".ModelDiscoverer", "ModelDiscoverer"),
     "ModelMigrationComparator": (
         ".ModelMigrationComparator",
@@ -27,6 +28,7 @@ __all__ = [
     "MigrationFileManager",
     "MigrationGenerator",
     "MigrationTracker",
+    "ModelDeclarationRefused",
     "ModelDiscoverer",
     "ModelMigrationComparator",
     "migration_table_actions",

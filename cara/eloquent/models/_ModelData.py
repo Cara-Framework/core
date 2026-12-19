@@ -458,36 +458,15 @@ def _model_cast_attribute(self, attribute, value):
     if attribute not in self.__casts__:
         return value
 
-    cast_method = self.__casts__[attribute]
-    cast_map = self.get_cast_map()
-
     if value is None:
         return None
 
-    if attribute in (getattr(self, "__seal_context__", None) or {}):
-        return _cast_get(self, attribute, value)
-
-    if isinstance(cast_method, str):
-        # Handle parametrized casts
-        if ":" in cast_method:
-            cast_type, cast_params = cast_method.split(":", 1)
-
-            if cast_type in cast_map:
-                if cast_type == "datetime":
-                    parts = cast_params.split(",")
-                    format_str = parts[0] if parts else None
-                    timezone = parts[1].strip() if len(parts) > 1 else "UTC"
-                    return cast_map[cast_type](format_str, timezone).get(value)
-                elif cast_type == "decimal":
-                    precision = int(cast_params) if cast_params.isdigit() else 2
-                    return cast_map[cast_type](precision).get(value)
-                # array / hash / other single-param casts share the same path
-                return cast_map[cast_type](cast_params).get(value)
-
-        elif cast_method in cast_map:
-            return cast_map[cast_method]().get(value)
-
-    return cast_method(value)
+    # The cast an attribute read applies (``get_value``): the registry, which
+    # knows every cast name a model may declare. A second, hand-kept name map
+    # used to answer here; it lacked ``integer`` / ``boolean`` / ``time`` and
+    # every product-registered cast, and a miss called the cast NAME
+    # (``TypeError: 'str' object is not callable``).
+    return _cast_get(self, attribute, value)
 
 
 def _model_getitem(self, attribute):

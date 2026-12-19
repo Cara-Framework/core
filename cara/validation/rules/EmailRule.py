@@ -24,11 +24,10 @@ class EmailRule(BaseRule):
       ``user@example..com`` slipped through and only bounced at the
       SMTP submission layer.
 
-    * **Hyphen allowed in the TLD group** so punycode IDN TLDs like
-      ``xn--p1ai`` (Russian .рф) validate. Pre-fix the TLD pattern
-      was ``\\w+`` — ``\\w`` excludes ``-``, so every IDN domain on
-      the SMTP transit form was rejected, locking out
-      Cyrillic / Devanagari / Hebrew / etc.-script address users.
+    * **Punycode IDN TLDs** like ``xn--p1ai`` (Russian .рф) validate.
+      An earlier TLD pattern was ``\\w+`` — ``\\w`` excludes ``-``, so
+      every IDN domain on the SMTP transit form was rejected, locking
+      out Cyrillic / Devanagari / Hebrew / etc.-script address users.
 
     * **No trailing newline.** Python's default-mode regex ``$``
       matches end-of-string OR just before a final ``\\n`` —
@@ -47,15 +46,22 @@ class EmailRule(BaseRule):
       Django / Laravel enforce.
     """
 
-    # Local-part: one or more ``label`` groups separated by single dots,
-    # where a label is at least one of ``[\w\-\+]`` (no dot inside a
-    # label → no ``..`` run).
-    # Domain: same shape, then a literal ``.``, then a TLD that allows
-    # ``[\w\-]+`` so punycode IDN TLDs (``xn--p1ai``) match.
-    _LOCAL = r"[\w\-\+]+(?:\.[\w\-\+]+)*"
-    _DOMAIN = r"[\w\-]+(?:\.[\w\-]+)*"
-    _TLD = r"[\w\-]+"
-    _pattern = re.compile(rf"^{_LOCAL}@{_DOMAIN}\.{_TLD}$")
+    # Local-part: an RFC 5322 dot-atom over ASCII ``atext`` — runs of
+    # letters, digits and ``!#$%&'*+/=?^_`{|}~-`` separated by single
+    # dots (no leading, trailing or doubled dot). ``o'neil@…`` and
+    # ``a&b@…`` are ordinary deliverable addresses; the old ``[\w\-\+]``
+    # refused them while ``\w`` let non-ASCII letters in.
+    # Domain: RFC 1035 LDH labels (letters, digits, inner hyphens, 1-63
+    # characters), then a top-level label that is alphabetic or punycode
+    # ``xn--…`` (an all-digit TLD does not exist). No underscore, no
+    # leading/trailing hyphen: such a domain can never receive mail.
+    # ``re.ASCII`` keeps every class ASCII-only. Cara is shared with a
+    # second product: this is the framework's one ``email`` grammar.
+    _ATEXT = r"A-Za-z0-9!#$%&'*+/=?^_`{|}~\-"
+    _LOCAL = rf"[{_ATEXT}]+(?:\.[{_ATEXT}]+)*"
+    _LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9\-]{0,61}[A-Za-z0-9])?"
+    _TLD = r"(?:[A-Za-z]{2,63}|xn--[A-Za-z0-9\-]{0,58}[A-Za-z0-9])"
+    _pattern = re.compile(rf"{_LOCAL}@(?:{_LABEL}\.)+{_TLD}", re.ASCII)
 
     # RFC 5321 §4.5.3.1 — local-part 64 octets, full path 254 octets
     # (the standard quotes 256 minus the ``<>`` mailbox brackets).

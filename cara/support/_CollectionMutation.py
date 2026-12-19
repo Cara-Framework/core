@@ -15,10 +15,14 @@ def _collection_pop(self):
     Removes and returns the last item from the collection.
 
     Returns:
-        The last item in the collection.
+        The last item in the collection (a keyed collection's last value),
+        or None when it is empty.
     """
-    last = self._items.pop()
-    return last
+    if not self._items:
+        return None
+    if isinstance(self._items, dict):
+        return self._items.popitem()[1]
+    return self._items.pop()
 
 
 def _collection_prepend(self, value, key=None):
@@ -48,8 +52,11 @@ def _collection_pull(self, key):
         key: The key to remove.
 
     Returns:
-        The removed item.
+        The removed item, or None when the key does not exist (nothing is
+        removed then: ``shift()`` on an empty collection was an IndexError).
     """
+    if not self.has(key):
+        return None
     value = self.get(key)
     self.forget(key)
     return value
@@ -102,10 +109,10 @@ def _collection_random(self, count=None):
             "count argument must be inferior to collection length."
         )
     elif count:
-        items = random_module.sample(self._items, k=count)
+        items = random_module.sample(self._values(), k=count)
         return self.__class__(items)
     else:
-        return random_module.choice(self._items)
+        return random_module.choice(self._values())
 
 
 def _collection_reduce(self, callback, initial=0):
@@ -138,12 +145,16 @@ def _collection_reject(self, callback):
 
 def _collection_reverse(self):
     """
-    Reverses the order of the collection's items.
+    Reverses the order of the collection's items (a keyed collection keeps
+    each value under its key).
 
     Returns:
         The collection instance.
     """
-    self._items = self._items[::-1]
+    if isinstance(self._items, dict):
+        self._items = dict(reversed(self._items.items()))
+    else:
+        self._items = self._items[::-1]
     return self
 
 
@@ -159,11 +170,11 @@ def _collection_search(self, value, strict=False):
         The key of the first matching item or False if no match is found.
     """
     if callable(value):
-        for key, item in enumerate(self):
+        for key, item in self._pairs():
             if value(item):
                 return key
     else:
-        for key, item in enumerate(self):
+        for key, item in self._pairs():
             # strict: type must match too (Laravel's === semantics) —
             # the two branches used to be identical, making the
             # parameter a no-op.
@@ -181,7 +192,8 @@ def _collection_serialize(self):
     Converts the collection into a serialized array of items.
 
     Returns:
-        The serialized array.
+        The serialized array; for a keyed collection a dict of each key to
+        its serialized value (walked bare, the dict gave only its keys).
     """
 
     def _serialize(item):
@@ -194,6 +206,8 @@ def _collection_serialize(self):
             return item.to_dict()
         return item
 
+    if isinstance(self._items, dict):
+        return {key: _serialize(item) for key, item in self._items.items()}
     return list(map(_serialize, self))
 
 
@@ -207,7 +221,7 @@ def _collection_add_relation(self, result=None):
     Returns:
         The collection instance.
     """
-    for model in self._items:
+    for model in self:
         if hasattr(model, "add_relations"):
             model.add_relations(result or {})
         elif hasattr(model, "add_relation"):
@@ -221,8 +235,11 @@ def _collection_shift(self):
     Removes and returns the first item from the collection.
 
     Returns:
-        The first item in the collection.
+        The first item in the collection (a keyed collection's first value),
+        or None when it is empty.
     """
+    if isinstance(self._items, dict):
+        return self.pull(next(iter(self._items))) if self._items else None
     return self.pull(0)
 
 
@@ -234,13 +251,20 @@ def _collection_sort(self, key=None):
         key: The key to sort by.
 
     Returns:
-        The collection instance.
+        The collection instance (a keyed collection keeps each value under
+        its key, ordered by the values).
     """
+
+    def by_key(x):
+        return x[key] if isinstance(x, dict) else getattr(x, key, x)
+
+    if isinstance(self._items, dict):
+        order = by_key if key else _identity
+        self._items = dict(sorted(self._items.items(), key=lambda pair: order(pair[1])))
+        return self
+
     if key:
-        self._items.sort(
-            key=lambda x: x[key] if isinstance(x, dict) else getattr(x, key, x),
-            reverse=False,
-        )
+        self._items.sort(key=by_key, reverse=False)
         return self
 
     self._items = sorted(self)
@@ -257,30 +281,42 @@ def _collection_sort_by(self, callback=None):
         callback: The callback or key to sort by (supports dot notation and wildcards).
 
     Returns:
-        A new Collection instance with the sorted items.
+        A new Collection instance with the sorted items, None values first.
+    """
+    return _sorted_by(self, callback, reverse=False)
+
+
+def _sorted_by(self, callback, *, reverse):
+    """The items ordered by ``callback`` (None, a callable or a key path).
+
+    A None value sorts before every other value ascending (after it
+    descending), as Laravel's ``sortBy`` puts null first: compared bare, a
+    None beside a number was a ``TypeError`` — a nullable timestamp sorted in
+    memory became a 500.
     """
     if callback is None:
-        return self.__class__(sorted(self._items))
-
-    if callable(callback):
-        return self.__class__(sorted(self._items, key=callback))
-
-    if "*" in str(callback):
-        # Handle wildcards - use the first wildcard match for sorting
-        return self.__class__(
-            sorted(
-                self._items,
-                key=lambda x: (self._data_get_with_wildcards(x, callback) or [None])[0],
-            )
-        )
+        value = _identity
+    elif callable(callback):
+        value = callback
+    elif "*" in str(callback):
+        # Wildcards: the first wildcard match decides the order.
+        def value(x):
+            return (self._data_get_with_wildcards(x, callback) or [None])[0]
     else:
         # Regular path with dot notation support
-        return self.__class__(
-            sorted(
-                self._items,
-                key=lambda x: self._data_get(x, callback),
-            )
-        )
+
+        def value(x):
+            return self._data_get(x, callback)
+
+    def none_first(x):
+        answer = value(x)
+        return (answer is not None, answer)
+
+    return self.__class__(sorted(self._values(), key=none_first, reverse=reverse))
+
+
+def _identity(x):
+    return x
 
 
 def _collection_sort_by_desc(self, callback=None):
@@ -293,32 +329,9 @@ def _collection_sort_by_desc(self, callback=None):
         callback: The callback or key to sort by (supports dot notation and wildcards).
 
     Returns:
-        A new Collection instance with the sorted items.
+        A new Collection instance with the sorted items, None values last.
     """
-    if callback is None:
-        return self.__class__(sorted(self._items, reverse=True))
-
-    if callable(callback):
-        return self.__class__(sorted(self._items, key=callback, reverse=True))
-
-    if "*" in str(callback):
-        # Handle wildcards - use the first wildcard match for sorting
-        return self.__class__(
-            sorted(
-                self._items,
-                key=lambda x: (self._data_get_with_wildcards(x, callback) or [None])[0],
-                reverse=True,
-            )
-        )
-    else:
-        # Regular path with dot notation support
-        return self.__class__(
-            sorted(
-                self._items,
-                key=lambda x: self._data_get(x, callback),
-                reverse=True,
-            )
-        )
+    return _sorted_by(self, callback, reverse=True)
 
 
 def _collection_sum(self, key=None):
@@ -343,7 +356,7 @@ def _collection_sum(self, key=None):
     log line and no exception. Money is ``Decimal`` end-to-end; a
     collection that cannot be summed must say so, loudly.
     """
-    items = (self._get_value(key) or []) if key is not None else self._items
+    items = (self._get_value(key) or []) if key is not None else self._values()
     if not items:
         return 0
     return builtins.sum(items)

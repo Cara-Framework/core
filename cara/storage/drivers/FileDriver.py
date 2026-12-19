@@ -91,26 +91,38 @@ class FileDriver(StorageContract):
         os.makedirs(directory, exist_ok=True)
         return os.open(path, flags, 0o666)
 
+    #: What the OS answers for a key that is not there: no such file, or a path
+    #: component that is a file rather than a directory.
+    _ABSENT = (FileNotFoundError, NotADirectoryError)
+
     def get(self, key: str) -> bytes:
+        """The bytes under ``key``; ``KeyNotFoundException`` when it is absent.
+
+        Opened directly, never probed first: an ``exists`` check before the
+        ``open`` left a window where a concurrent delete turned "not found"
+        into a read failure (a 5xx for a photo that is simply gone).
+        """
         file_path = self._file_path(key)
-        if not os.path.exists(file_path):
-            raise KeyNotFoundException(f"Key '{key}' not found in storage.")
         try:
             with open(file_path, "rb") as f:
                 return f.read()
+        except self._ABSENT as e:
+            raise KeyNotFoundException(f"Key '{key}' not found in storage.") from e
         except Exception as e:
             raise StorageException(f"Failed to read data for key '{key}': {e}") from e
 
     def delete(self, key: str) -> bool:
+        """Remove ``key``; ``False`` when it was already gone (also when a
+        concurrent delete removed it first)."""
         file_path = self._file_path(key)
-        if not os.path.exists(file_path):
-            return False
         try:
             os.remove(file_path)
-            self._prune_empty_parents(os.path.dirname(file_path))
-            return True
+        except self._ABSENT:
+            return False
         except Exception as e:
             raise StorageException(f"Failed to delete key '{key}': {e}") from e
+        self._prune_empty_parents(os.path.dirname(file_path))
+        return True
 
     def exists(self, key: str) -> bool:
         return os.path.exists(self._file_path(key))

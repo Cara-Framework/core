@@ -251,6 +251,20 @@ def is_validation(kind: str | None, key: str | None = None) -> bool:
     return kind in _VALIDATES or bool(key and key.endswith(":validate"))
 
 
+def has_nothing_to_undo(kind: str | None, key: str | None = None) -> bool:
+    """Whether a recorded step leaves nothing a rollback could reverse.
+
+    A VALIDATE only proves rows (the ADD carries the reverse), and an
+    in-place ``REINDEX`` of an INVALID index restores nothing that was
+    there before. A rebuild that resumed a reviewed CONCURRENTLY build is
+    recorded under that build's key, without the ``:rebuild`` suffix, and
+    carries its ``DROP INDEX`` reverse: it is the create, not this.
+    """
+    return is_validation(kind, key) or (
+        kind == "rebuild_index" and bool(key and key.endswith(":rebuild"))
+    )
+
+
 _SET_NOT_NULL_RE = re.compile(
     r'^ALTER TABLE "(?P<table>\w+)" ALTER COLUMN "(?P<column>\w+)" SET NOT NULL$'
 )
@@ -468,6 +482,7 @@ __all__ = [
     "STATUS_APPLIED",
     "STATUS_FAILED",
     "STATUS_REVERSED",
+    "has_nothing_to_undo",
     "is_validation",
     "migration_to_run",
     "reverse_preflight",

@@ -268,8 +268,20 @@ def _model_save(self, **kwargs: Any) -> bool:
 
     # Perform the actual save operation
     if is_new_record:
-        # Create new record
-        result = self.__class__.create(self.all_attributes(), **kwargs)
+        # Create new record. A column assigned on the instance is an explicit
+        # write, as in the update branch below: it is not filtered through
+        # ``__fillable__`` / ``__guarded__`` (a new row used to lose it while
+        # save() answered True). Values a mass door filled in
+        # (``first_or_new``, ``fill``) still pass that filter. ``create``
+        # set-casts once: ``all_attributes`` reads each cast column back first.
+        values = self.all_attributes()
+        assigned = self.get_dirty_attributes()
+        payload = self.filter_mass_assignment(
+            {key: value for key, value in values.items() if key not in assigned}
+        )
+        payload.update({key: value for key, value in values.items() if key in assigned})
+        kwargs.setdefault("ignore_mass_assignment", True)
+        result = self.__class__.create(payload, **kwargs)
         if result:
             # Copy created record's attributes back to this instance
             self.__attributes__.update(result.__attributes__)

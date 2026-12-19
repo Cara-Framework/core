@@ -475,6 +475,26 @@ class RedisCacheDriver(CacheContract):
         "return value"
     )
 
+    # A version stamp is a counter that may never come back to a number it
+    # held: entries are named after it. A missing stamp (first touch, expiry,
+    # ``forget_pattern``) is seeded from the server clock in microseconds —
+    # above every value an earlier life of the key reached, since no key is
+    # bumped once per microsecond — and then advanced, all in one script. The
+    # seed is spelled from TIME's own strings: a Lua number that large would be
+    # handed to SET in exponent form.
+    _STAMP_LUA = (
+        "if redis.call('exists', KEYS[1]) == 0 then "
+        "local clock = redis.call('time'); "
+        "local seed = clock[1] .. string.rep('0', 6 - string.len(clock[2])) "
+        ".. clock[2]; "
+        "redis.call('set', KEYS[1], seed, 'EX', ARGV[2]); "
+        "end; "
+        "local value = redis.call('incrby', KEYS[1], ARGV[1]); "
+        "local expiry = redis.call('ttl', KEYS[1]); "
+        "if expiry < 0 then redis.call('expire', KEYS[1], ARGV[2]); end; "
+        "return value"
+    )
+
     def increment(self, key: str, amount: int = 1, ttl: int | None = None) -> int:
         """Atomically increment via Redis INCRBY.
 
@@ -482,6 +502,17 @@ class RedisCacheDriver(CacheContract):
         corrupt state and backend failures raise; resetting a damaged
         security counter would weaken every limit that consumes it.
         """
+        return self._eval_counter(
+            self._INCREMENT_WITH_EXPIRY_LUA, key, amount, ttl, "counter increment"
+        )
+
+    def stamp(self, key: str, amount: int, ttl: int) -> int:
+        """Advance a version stamp; see ``CacheContract.stamp``."""
+        return self._eval_counter(self._STAMP_LUA, key, amount, ttl, "version stamp")
+
+    def _eval_counter(
+        self, script: str, key: str, amount: int, ttl: int | None, operation: str
+    ) -> int:
         redis_key = self._counter_key(key)
         if isinstance(amount, bool) or not isinstance(amount, int):
             raise TypeError("Cache counter amount must be an integer")
@@ -495,18 +526,11 @@ class RedisCacheDriver(CacheContract):
                 "Cache counters require a positive expiration"
             )
         try:
-            return int(
-                self._client.eval(
-                    self._INCREMENT_WITH_EXPIRY_LUA,
-                    1,
-                    redis_key,
-                    amount,
-                    ttl,
-                )
-            )
+            return int(self._client.eval(script, 1, redis_key, amount, ttl))
         except Exception as exc:
             Log.error(
-                "[RedisCacheDriver] counter increment failed for '%s': %s",
+                "[RedisCacheDriver] %s failed for '%s': %s",
+                operation,
                 key,
                 exc,
                 category="cache",

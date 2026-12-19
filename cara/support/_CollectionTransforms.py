@@ -189,13 +189,14 @@ def _collection_slice(self, offset, length=None):
     Returns:
         A new Collection instance with the sliced items.
     """
+    values = self._values()
     if offset < 0:
-        offset = len(self._items) + offset
+        offset = len(values) + offset
 
     if length is None:
-        return self.__class__(self._items[offset:])
+        return self.__class__(values[offset:])
 
-    return self.__class__(self._items[offset : offset + length])
+    return self.__class__(values[offset : offset + length])
 
 
 def _collection_keys(self):
@@ -218,10 +219,7 @@ def _collection_values(self):
     Returns:
         A new Collection instance with the values.
     """
-    if isinstance(self._items, dict):
-        return self.__class__(list(self._items.values()))
-
-    return self.__class__(self._items)
+    return self.__class__(self._values())
 
 
 def _collection_get(self, key, default=None):
@@ -380,4 +378,4 @@ def _collection_combine(self, values):
             "The number of keys must match the number of values"
         )
 
-    return self.__class__(dict(zip(self._items, values, strict=False)))
+    return self.__class__(dict(zip(self._values(), values, strict=False)))

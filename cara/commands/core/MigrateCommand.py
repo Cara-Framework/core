@@ -77,7 +77,7 @@ class MigrateCommand(CommandBase):
             and not self._confirm_production()
         ):
             self.info("× Migration aborted by user.")
-            return
+            return 1
 
         try:
             # Get migration manager

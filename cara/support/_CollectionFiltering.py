@@ -19,12 +19,13 @@ def _collection_transform(self, callback):
         callback: The transformation callback.
 
     Returns:
-        The collection instance.
+        The collection instance (a keyed collection keeps each new value
+        under its key).
     """
     self._check_is_callable(callback)
 
-    for i, item in enumerate(self._items):
-        self._items[i] = callback(item)
+    for key, item in self._pairs():
+        self._items[key] = callback(item)
 
     return self
 
@@ -40,35 +41,46 @@ def _collection_unique(self, key=None):
         A new Collection instance with the unique items.
     """
     if not key:
-        # First occurrences, in order. ``list(set(...))`` returned them in
-        # hash order (different on every run for strings) and raised on
-        # unhashable rows such as dicts.
+        # Eager loading dedupes its keys here: all-hashable items take the
+        # C-speed path.
         try:
-            items = list(dict.fromkeys(self._items))
+            return self.__class__(list(dict.fromkeys(self._values())))
         except TypeError:
-            items = []
-            for item in self._items:
-                if item not in items:
-                    items.append(item)
-        return self.__class__(items)
+            return self.__class__(_first_occurrences(self._values(), lambda item: item))
 
-    keys = set()
-    items = []
-    if isinstance(self.all(), dict):
-        return self
+    # The key is read like every other keyed method reads it (dot paths; None
+    # when an item lacks it): ``getattr(item, key)`` raised on an object
+    # without the attribute.
+    return self.__class__(
+        _first_occurrences(
+            self,
+            lambda item: item if isinstance(item, str) else self._data_get(item, key),
+        )
+    )
 
-    for item in self:
-        if isinstance(item, dict):
-            comparison = item.get(key)
-        elif isinstance(item, str):
-            comparison = item
-        else:
-            comparison = getattr(item, key)
-        if comparison not in keys:
-            items.append(item)
-            keys.add(comparison)
 
-    return self.__class__(items)
+def _first_occurrences(items, value):
+    """The items whose ``value(item)`` is seen for the first time, in order.
+
+    ``list(set(...))`` returned them in hash order (different on every run
+    for strings); a value that cannot be hashed (a dict row, a list) is
+    compared by equality instead of raising ``TypeError``.
+    """
+    seen = set()
+    seen_unhashable = []
+    kept = []
+    for item in items:
+        comparison = value(item)
+        try:
+            if comparison in seen:
+                continue
+            seen.add(comparison)
+        except TypeError:
+            if comparison in seen_unhashable:
+                continue
+            seen_unhashable.append(comparison)
+        kept.append(item)
+    return kept
 
 
 def _collection_duplicates(self, key=None):
@@ -86,7 +98,7 @@ def _collection_duplicates(self, key=None):
         # replaces returned them in hash order.
         seen = set()
         duplicates = {}
-        for item in self._items:
+        for item in self._values():
             if item in seen:
                 duplicates[item] = None
             else:
@@ -136,7 +148,7 @@ def _collection_where(self, key, *args):
 
     attributes = []
 
-    for item in self._items:
+    for item in self._values():
         if "*" in str(key):
             # Handle wildcards - check if any wildcard match satisfies the condition
             wildcard_values = self._data_get_with_wildcards(item, key)
@@ -171,14 +183,14 @@ def _collection_where_in(self, key, values):
         return self.__class__(
             [
                 item
-                for item in self._items
+                for item in self._values()
                 if any(wanted(val) for val in self._data_get_with_wildcards(item, key))
             ]
         )
     else:
         # Regular path
         return self.__class__(
-            [item for item in self._items if wanted(self._data_get(item, key))]
+            [item for item in self._values() if wanted(self._data_get(item, key))]
         )
 
 
@@ -202,7 +214,7 @@ def _collection_where_not_in(self, key, values):
         return self.__class__(
             [
                 item
-                for item in self._items
+                for item in self._values()
                 if not any(
                     unwanted(val) for val in self._data_get_with_wildcards(item, key)
                 )
@@ -211,7 +223,7 @@ def _collection_where_not_in(self, key, values):
     else:
         # Regular path
         return self.__class__(
-            [item for item in self._items if not unwanted(self._data_get(item, key))]
+            [item for item in self._values() if not unwanted(self._data_get(item, key))]
         )
 
 
@@ -234,10 +246,18 @@ def _collection_where_between(self, key, values):
     return self.__class__(
         [
             item
-            for item in self._items
-            if min_value <= self._data_get(item, key) <= max_value
+            for item in self._values()
+            if _within(self._data_get(item, key), min_value, max_value)
         ]
     )
+
+
+def _within(value, min_value, max_value) -> bool:
+    """Whether ``value`` lies in the closed range; a None value lies outside it.
+
+    Compared bare, a None beside a number was a ``TypeError``.
+    """
+    return value is not None and min_value <= value <= max_value
 
 
 def _collection_where_not_between(self, key, values):
@@ -259,9 +279,8 @@ def _collection_where_not_between(self, key, values):
     return self.__class__(
         [
             item
-            for item in self._items
-            if self._data_get(item, key) < min_value
-            or self._data_get(item, key) > max_value
+            for item in self._values()
+            if not _within(self._data_get(item, key), min_value, max_value)
         ]
     )
 
@@ -277,10 +296,10 @@ def _collection_where_null(self, key=None):
         A new Collection instance with the filtered items.
     """
     if key is None:
-        return self.__class__([item for item in self._items if item is None])
+        return self.__class__([item for item in self._values() if item is None])
 
     return self.__class__(
-        [item for item in self._items if self._data_get(item, key) is None]
+        [item for item in self._values() if self._data_get(item, key) is None]
     )
 
 
@@ -295,10 +314,10 @@ def _collection_where_not_null(self, key=None):
         A new Collection instance with the filtered items.
     """
     if key is None:
-        return self.__class__([item for item in self._items if item is not None])
+        return self.__class__([item for item in self._values() if item is not None])
 
     return self.__class__(
-        [item for item in self._items if self._data_get(item, key) is not None]
+        [item for item in self._values() if self._data_get(item, key) is not None]
     )
 
 

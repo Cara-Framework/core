@@ -8,6 +8,7 @@ from cara.facades import DB
 
 from ..observers import ObservesEvents
 from . import (
+    _QueryAggregateRun,
     _QueryAggregation,
     _QueryConstraints,
     _QueryCursorPagination,
@@ -249,15 +250,16 @@ class QueryBuilder(ObservesEvents):
     set_updates = _QueryExecution._qb_set_updates
     increment = _QueryExecution._qb_increment
     decrement = _QueryExecution._qb_decrement
-    sum = _QueryExecution._qb_sum
-    count = _QueryExecution._qb_count
-    max = _QueryExecution._qb_max
     order_by = _QueryExecution._qb_order_by
     order_by_raw = _QueryExecution._qb_order_by_raw
     group_by = _QueryExecution._qb_group_by
     group_by_raw = _QueryExecution._qb_group_by_raw
     aggregate = _QueryExecution._qb_aggregate
-    _run_aggregate = _QueryExecution._qb_run_aggregate
+
+    sum = _QueryAggregateRun._qb_sum
+    count = _QueryAggregateRun._qb_count
+    max = _QueryAggregateRun._qb_max
+    _run_aggregate = _QueryAggregateRun._qb_run_aggregate
 
     first = _QueryResults._qb_first
     first_or_create = _QueryResults._qb_first_or_create
@@ -293,7 +295,7 @@ class QueryBuilder(ObservesEvents):
     debug_sql = _QueryAggregation._qb_debug_sql
     run_scopes = _QueryAggregation._qb_run_scopes
     to_qmark = _QueryAggregation._qb_to_qmark
-    _append_unions_sql = _QueryAggregation._qb_append_unions_sql
+    _compile_statement = _QueryAggregation._qb_compile_statement
     new = _QueryAggregation._qb_new
     avg = _QueryAggregation._qb_avg
     min = _QueryAggregation._qb_min

@@ -14,16 +14,6 @@ class SQLiteGrammar(BaseGrammar):
         "COUNT": "COUNT",
     }
 
-    join_keywords = {
-        "inner": "INNER JOIN",
-        "join": "INNER JOIN",
-        "outer": "OUTER JOIN",
-        "left": "LEFT JOIN",
-        "right": "LEFT JOIN",
-        "left_inner": "LEFT INNER JOIN",
-        "right_inner": "LEFT INNER JOIN",
-    }
-
     column_strings = {
         "select": '{table}."{column}"{alias}{separator}',
         "select_all": "{table}.*{separator}",
@@ -214,7 +204,10 @@ class SQLiteGrammar(BaseGrammar):
         Returns:
             self
         """
-        if not self._limit:
+        # SQLite has no OFFSET without LIMIT; ``-1`` stands for "no limit".
+        # Only the unset sentinels mean that: ``limit(0)`` is zero rows, and
+        # reading it as unset returned every row after the offset.
+        if self._limit is False or self._limit is None:
             self._limit = -1
 
         return super().process_offset()

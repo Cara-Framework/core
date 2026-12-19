@@ -12,6 +12,7 @@ from typing import Any
 from cara.configuration import config
 from cara.exceptions import ConfigurationException
 from cara.foundation import Provider
+from cara.logging.ChannelConfigurator import resolve_log_level
 from cara.logging.Logger import Logger
 from cara.logging.PythonLoggerAdapter import install_cara_loggers
 
@@ -42,27 +43,23 @@ class LoggerProvider(Provider):
             logging_config: Configuration from config/logging.py
 
         Raises:
-            ValueError: If any channel has invalid log level
-        """
-        valid_levels = [
-            "TRACE",
-            "DEBUG",
-            "INFO",
-            "SUCCESS",
-            "WARNING",
-            "ERROR",
-            "CRITICAL",
-        ]
+            ConfigurationException: If any channel has an invalid log level
 
+        The check is ``resolve_log_level``, the same resolver the configurator
+        hands to loguru and ``Logger`` filters with: a level this accepts is
+        one every later reader understands.
+        """
         channels = logging_config.get("channels", {})
         for channel_name, channel_config in channels.items():
             level = channel_config.get("LEVEL", "DEBUG")
-            if level.upper() not in valid_levels:
+            try:
+                resolve_log_level(level)
+            except ValueError:
                 raise ConfigurationException(
                     f"Invalid log level '{level}' for channel '{channel_name}'. "
-                    f"Valid levels: {', '.join(valid_levels)}. "
-                    f"Check your .env file or config/logging.py"
-                )
+                    "Valid levels: TRACE, DEBUG, INFO, SUCCESS, WARNING, ERROR, "
+                    "CRITICAL. Check your .env file or config/logging.py"
+                ) from None
 
     def _configure_cara_logger(self, logging_config: dict[str, Any]) -> None:
         """

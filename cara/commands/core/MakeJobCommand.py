@@ -53,11 +53,11 @@ class MakeJobCommand(CommandBase):
             job_info = self._prepare_job_info(name)
         except InvalidArgumentException as e:
             self.error(f"❌ {e}")
-            return
+            return 1
 
         # Check if file exists
         if self._check_existing_file(job_info):
-            return
+            return 1
 
         # Dry run mode
         if self.option("dry"):
@@ -69,7 +69,7 @@ class MakeJobCommand(CommandBase):
             self._generate_job(job_info)
         except Exception as e:
             self.error(f"❌ Failed to generate job: {e}")
-            return
+            return 1
 
     def _prepare_job_info(self, name: str) -> dict:
         """Prepare job information."""

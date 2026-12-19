@@ -52,8 +52,18 @@ class UpCommand(CommandBase):
         if not self._check_maintenance_status():
             return
 
-        # Get maintenance info
-        maintenance_info = self._get_maintenance_info()
+        # The file's contents are for display only. CheckMaintenanceMode
+        # answers 503 on the file's EXISTENCE, whatever it holds, so an empty
+        # or truncated file (``touch MAINTENANCE``, an interrupted write) is
+        # still maintenance mode — and the one command that ends it must not
+        # stop at being unable to describe it.
+        try:
+            maintenance_info = self._get_maintenance_info()
+        except StorageException as unreadable:
+            self.warning(
+                f"⚠️  {unreadable}: {self.maintenance_file} (shown as unreadable)"
+            )
+            maintenance_info = None
 
         # Dry run mode
         if self.option("dry"):
@@ -64,12 +74,9 @@ class UpCommand(CommandBase):
         if self._requires_production_confirmation():
             return
 
-        # Deactivate maintenance mode
-        try:
-            self._deactivate_maintenance(maintenance_info)
-        except Exception as e:
-            self.error(f"❌ {e}")
-            return
+        # A failure to remove the file reaches the command runner, which
+        # exits non-zero: the API is still answering 503.
+        self._deactivate_maintenance(maintenance_info)
 
     def _check_maintenance_status(self) -> bool:
         """Check if maintenance mode is currently active."""
@@ -85,19 +92,14 @@ class UpCommand(CommandBase):
         self.info("🔍 DRY RUN MODE - No changes will be made")
         self.info("📋 Current maintenance mode status:")
 
-        if maintenance_info:
+        # None is "could not be read"; an empty object read fine and says
+        # nothing more than that the file exists.
+        if maintenance_info is not None:
             self.info("   Status: ACTIVE")
             self.info(f"   Message: {maintenance_info.get('message', 'N/A')}")
             self.info(f"   Created: {maintenance_info.get('created_at', 'Unknown')}")
-
-            if maintenance_info.get("retry_after"):
-                self.info(f"   Retry After: {maintenance_info['retry_after']} seconds")
-
-            if maintenance_info.get("allowed_ips"):
-                self.info(f"   Allowed IPs: {', '.join(maintenance_info['allowed_ips'])}")
-
-            if maintenance_info.get("secret"):
-                self.info("   Bypass Secret: Configured")
+        else:
+            self.info("   Status: ACTIVE (contents unreadable)")
 
         self.info(f"   File Location: {self.maintenance_file}")
         self.info("\n🔓 Would deactivate maintenance mode by removing the file")
@@ -118,7 +120,7 @@ class UpCommand(CommandBase):
         """Deactivate maintenance mode."""
         self.info("📋 Current maintenance configuration:")
 
-        if maintenance_info:
+        if maintenance_info is not None:
             self.info(f"   Message: {maintenance_info.get('message', 'N/A')}")
             self.info(f"   Active since: {maintenance_info.get('created_at', 'Unknown')}")
 

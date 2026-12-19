@@ -1,8 +1,8 @@
 """
 RequiredUnless Validation Rule.
 
-Field is required unless another field equals a given value.
-Usage: ``required_unless:other_field,value``.
+Field is required unless another field equals any of the given values.
+Usage: ``required_unless:other_field,value[,value…]``.
 """
 
 from __future__ import annotations
@@ -11,7 +11,7 @@ from typing import Any
 
 from cara.validation.MessageFormatter import MessageFormatter
 from cara.validation.rules.BaseRule import BaseRule
-from cara.validation.rules.RequiredIfRule import _values_match
+from cara.validation.rules.RequiredIfRule import _quoted_values, _values_match
 
 
 class RequiredUnlessRule(BaseRule):
@@ -22,8 +22,9 @@ class RequiredUnlessRule(BaseRule):
         parts = [p.strip() for p in raw.split(",")]
         if len(parts) < 2:
             return True
-        other_field, expected = parts[0], parts[1]
-        data = params.get("_data", {})
+        # Any listed value lifts the requirement (Laravel's grammar).
+        other_field, expected = parts[0], parts[1:]
+        actual = self.referenced(params, "required_unless", other_field)
         # See ``_values_match`` in RequiredIfRule for the full
         # rationale — the bare ``str(actual) == expected`` form this
         # replaces silently broke on bools (``str(False) == "false"``
@@ -33,7 +34,7 @@ class RequiredUnlessRule(BaseRule):
         # the sibling cross-field rules in lockstep — if a future
         # contributor relaxes the comparison on one, the other moves
         # with it.
-        if _values_match(data.get(other_field), expected):
+        if any(_values_match(actual, candidate) for candidate in expected):
             return True
         if value is None:
             return False
@@ -44,7 +45,7 @@ class RequiredUnlessRule(BaseRule):
         raw = params.get("required_unless", "")
         parts = [p.strip() for p in raw.split(",")]
         other = parts[0] if parts else ""
-        expected = parts[1] if len(parts) > 1 else ""
+        expected = _quoted_values(parts[1:])
         if other and expected:
-            return f"The {attr.lower()} field is required unless {other} is '{expected}'."
+            return f"The {attr.lower()} field is required unless {other} is {expected}."
         return f"The {attr.lower()} field is required unless the given condition is met."

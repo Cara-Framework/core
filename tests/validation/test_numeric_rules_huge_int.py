@@ -47,6 +47,23 @@ def test_comparison_rules_reject_huge_ints_without_raising(value):
     assert LtRule().validate("q", 5, {"lt": "o", "_data": {"o": value}}) is big
 
 
+@pytest.mark.parametrize("value", [HUGE, -HUGE])
+def test_numeric_rule_refuses_a_huge_int_like_its_string_form(value):
+    # ``PUT /finance/guardrails`` with ``min_margin_pct`` = 1 and 400 zeros:
+    # the body parser keeps a Python int and ``math.isfinite`` raised
+    # OverflowError out of ``numeric`` (a 500). The string spelling of the
+    # same number was already "not numeric"; the int must get that verdict.
+    from cara.validation import Validation
+    from cara.validation.rules import NumericRule
+
+    assert NumericRule().validate("q", value, {}) is False
+    assert NumericRule().validate("q", str(value), {}) is False
+    v = Validation.make({"p": value}, {"p": "nullable|numeric|gt:-100|lt:100"})
+    assert v.fails()
+    assert "p" in v.errors()
+    assert NumericRule().validate("q", 10**300, {}) is True
+
+
 def test_huge_int_strings_in_numeric_context_are_rejected():
     digits = "9" * 400
     numeric = {"_rules": ("numeric",)}

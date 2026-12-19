@@ -6,7 +6,8 @@ These are cheap wins. Most are ignored by non-browser clients but matter a
 lot when a browser consumes the response or accidentally lands on an API URL.
 
 Configurable via config/security.py → `SECURITY_HEADERS` dict, but defaults
-are production-safe for a JSON API:
+are production-safe for a JSON API. Each header is a default: a response
+whose handler already set it keeps the handler's value.
 
   - X-Content-Type-Options: nosniff
       Prevents browsers from MIME-sniffing a text response as HTML/JS.
@@ -62,10 +63,19 @@ class SecurityHeaders(Middleware):
         response = await next_fn(request)
 
         try:
+            # The policy is the DEFAULT, never an override: a handler that set
+            # one of these headers stated its own policy for that response
+            # (a downloaded attachment's ``sandbox``, a plain HTML page that
+            # needs its inline styles). Replacing it silently withdrew it.
             for name, value in self._headers.items():
-                response.header(name, value)
+                if response.header(name) is None:
+                    response.header(name, value)
 
-            if self._hsts and self._is_https(request):
+            if (
+                self._hsts
+                and response.header("Strict-Transport-Security") is None
+                and self._is_https(request)
+            ):
                 value = self._hsts
                 if self._hsts_preload and "preload" not in value:
                     value = f"{value}; preload"

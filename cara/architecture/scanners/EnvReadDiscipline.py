@@ -10,6 +10,9 @@ The guard flags four shapes:
 * importing anything from ``cara.environment`` (the ``env()`` helper's home),
   or the module itself (``import cara.environment``, ``from cara import
   environment``);
+* ``env`` through a module that RE-EXPORTS it (``cara.helpers``): ``from
+  cara.helpers import env`` binds the very same callable, and
+  ``helpers.env(...)`` reads it off the re-exporting module;
 * ``os.getenv(...)`` and ``os.environ.<attr>(...)`` calls;
 * ``os.environ[...]`` reads — both through whatever name the ``os`` module is
   bound to, so ``import os as _os`` changes nothing;
@@ -42,6 +45,10 @@ from cara.architecture.Finding import Finding
 from cara.architecture.Manifest import Manifest
 
 ENVIRONMENT_MODULE = "cara.environment"
+#: Modules that re-export the ``env`` helper under that name. They are not
+#: environment modules (their other names are legal), so only ``env`` is judged.
+_ENV_REEXPORT_MODULES = frozenset({"cara.helpers"})
+_ENV_HELPER = "env"
 OS_ENV_NAMES = frozenset({"getenv", "environ"})
 
 _ADVICE = "source it in config/ and inject the value"
@@ -54,6 +61,16 @@ def _is_os_environ(node: ast.AST, os_names: set[str]) -> bool:
         and isinstance(node.value, ast.Name)
         and node.value.id in os_names
     )
+
+
+def _dotted(node: ast.AST) -> str:
+    """``a.b.c`` for a Name/Attribute chain, ``""`` for anything else."""
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        prefix = _dotted(node.value)
+        return f"{prefix}.{node.attr}" if prefix else ""
+    return ""
 
 
 def _is_environment_module(dotted: str) -> bool:
@@ -80,9 +97,14 @@ class EnvReadDiscipline:
             # module-level twin of the ``from os import getenv`` slip that
             # ``bound`` exists to close.
             os_names: set[str] = {"os"}
+            # Every dotted name a re-exporting module (``cara.helpers``) answers
+            # to here, so ``helpers.env(...)`` is judged like ``env(...)``.
+            reexport_names: set[str] = set()
             for node in nodes_of(tree, IMPORT_NODE_TYPES):
                 if isinstance(node, ast.Import):
                     for alias in node.names:
+                        if alias.name in _ENV_REEXPORT_MODULES:
+                            reexport_names.add(alias.asname or alias.name)
                         if alias.name == "os" and alias.asname:
                             os_names.add(alias.asname)
                         elif _is_environment_module(alias.name):
@@ -109,15 +131,36 @@ class EnvReadDiscipline:
                         for alias in node.names
                         if alias.name == "env"
                     )
+                elif node.module in _ENV_REEXPORT_MODULES and not node.level:
+                    for alias in node.names:
+                        if alias.name == _ENV_HELPER:
+                            findings.append(
+                                Finding(
+                                    rel,
+                                    node.lineno,
+                                    f"imports env from {node.module} — {_ADVICE}",
+                                )
+                            )
+                            bound.add(alias.asname or alias.name)
                 elif node.module == "os":
                     bound.update(
                         alias.asname or alias.name
                         for alias in node.names
                         if alias.name in OS_ENV_NAMES
                     )
-                elif not node.level and any(
-                    _is_environment_module(f"{node.module}.{alias.name}")
-                    for alias in node.names
+                if not node.level:
+                    reexport_names.update(
+                        alias.asname or alias.name
+                        for alias in node.names
+                        if f"{node.module}.{alias.name}" in _ENV_REEXPORT_MODULES
+                    )
+                if (
+                    not node.level
+                    and not _is_environment_module(node.module)
+                    and any(
+                        _is_environment_module(f"{node.module}.{alias.name}")
+                        for alias in node.names
+                    )
                 ):
                     # ``from cara import environment``: the helper's module,
                     # reached through its parent package.
@@ -172,6 +215,21 @@ class EnvReadDiscipline:
                             rel,
                             node.lineno,
                             f"os.environ referenced — {_ADVICE}",
+                        )
+                    )
+                    continue
+                if (
+                    isinstance(node, ast.Attribute)
+                    and node.attr == _ENV_HELPER
+                    and isinstance(node.ctx, ast.Load)
+                    and _dotted(node.value) in reexport_names
+                ):
+                    findings.append(
+                        Finding(
+                            rel,
+                            node.lineno,
+                            f"reads the environment via `{_dotted(node.value)}.env` "
+                            f"— {_ADVICE}",
                         )
                     )
                     continue

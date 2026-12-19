@@ -79,8 +79,13 @@ def test_success_path_keeps_hsts_for_the_same_request():
         def __init__(self):
             self.headers: dict[str, str] = {}
 
-        def header(self, name, value):
+        # The real ``Response.header`` contract: one argument reads, two set.
+        # SecurityHeaders reads first (a handler's own policy wins).
+        def header(self, name, value=None):
+            if value is None:
+                return self.headers.get(name)
             self.headers[name] = value
+            return self
 
     response = _Response()
 

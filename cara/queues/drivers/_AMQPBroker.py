@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import ssl
 from typing import Any
-from urllib.parse import quote_plus, urlencode
+from urllib.parse import quote, urlencode
 
 try:
     import pika
@@ -412,16 +412,14 @@ def _amqp_broker_build_url(self, opts: dict[str, Any]) -> str:
         "vhost": opts.get("vhost", "/"),
     }
 
-    # URL encode username and password (handles special characters like *, #, %, etc.)
-    encoded_username = quote_plus(connection_params["username"])
-    encoded_password = quote_plus(connection_params["password"])
-
-    # Encode vhost (/ becomes %2F)
-    encoded_vhost = (
-        "%2F"
-        if not connection_params["vhost"] or connection_params["vhost"] == "/"
-        else connection_params["vhost"].replace("/", "%2F")
-    )
+    # Percent-encode every reserved byte (``safe=""``). pika decodes the
+    # userinfo and the vhost with ``unquote``, not ``unquote_plus``: a
+    # ``quote_plus`` space ("+") came back as a literal "+", so a secret with
+    # a space failed authentication. The vhost needs the same treatment: a
+    # "%", "?" or "#" in it would otherwise end or corrupt the path.
+    encoded_username = quote(connection_params["username"], safe="")
+    encoded_password = quote(connection_params["password"], safe="")
+    encoded_vhost = quote(connection_params["vhost"] or "/", safe="")
 
     scheme = str(opts.get("scheme", "amqp") or "amqp").lower()
     if scheme not in {"amqp", "amqps"}:

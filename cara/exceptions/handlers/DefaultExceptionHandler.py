@@ -341,7 +341,16 @@ class DefaultExceptionHandler:
             scope["response_sent"] = True
             return
         cors = self._cors_headers_for_scope(scope)
-        sec = self._security_headers_for_scope(scope)
+        # The security policy is a default, as on the success path
+        # (``SecurityHeaders``): a header the exception declared for its own
+        # response is its policy, and the manual fallback below would
+        # otherwise send both lines.
+        declared = {name for name, _value in headers or []}
+        sec = [
+            entry
+            for entry in self._security_headers_for_scope(scope)
+            if entry[0] not in declared
+        ]
         rid = self._request_id_header_for(request, scope)
         # ``Allow`` HTTP header for 405 Method Not Allowed responses
         # (RFC 9110 §15.5.6). The router stamps the allow-list on

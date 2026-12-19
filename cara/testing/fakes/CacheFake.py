@@ -34,6 +34,10 @@ class CacheFake:
         # The counter namespace (Redis keeps counters under their own prefix).
         self._counters: dict[str, int] = {}
         self._counter_ttls: dict[str, int | None] = {}
+        # The highest value each version stamp ever held. Survives ``forget``,
+        # ``forget_pattern`` and ``flush`` on purpose: a stamp must never come
+        # back to a number it held (see ``stamp``).
+        self._stamp_floors: dict[str, int] = {}
 
     # Production-side surface
     def get(self, key: str, default: Any = None, *, strict: bool = True) -> Any:
@@ -251,6 +255,23 @@ class CacheFake:
 
     def decrement(self, key: str, amount: int = 1, ttl: int | None = None) -> int:
         return self.increment(key, -amount, ttl)
+
+    def stamp(self, key: str, amount: int, ttl: int) -> int:
+        """``Cache.stamp``: a version stamp that never comes back to a number
+        it held.
+
+        The real drivers seed a missing stamp from the clock; the fake, which
+        reads no clock, seeds it one above the highest value the key ever held
+        (0 for a key it never saw), so tests keep small, deterministic stamps
+        and still see a forgotten stamp move forward instead of rewinding.
+        """
+        if isinstance(amount, bool) or not isinstance(amount, int):
+            raise TypeError("Cache counter amount must be an integer")
+        floor = self._stamp_floors.get(key)
+        seed = floor + 1 if key not in self._counters and floor is not None else 0
+        value = self.increment(key, seed + amount, ttl)
+        self._stamp_floors[key] = value if floor is None else max(floor, value)
+        return value
 
     def throttle(
         self,

@@ -101,6 +101,16 @@ def test_credentials_for_a_no_broker_process_cannot_authenticate() -> None:
     assert username not in {"guest", ""}
 
 
+def test_credentials_are_read_verbatim_not_type_guessed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # ``env()`` without a cast turns ``0012345`` into ``12345`` and ``on`` into
+    # True: the broker login then fails far from the config read.
+    monkeypatch.setenv("RABBIT_USERNAME", "on")
+    monkeypatch.setenv("RABBIT_PASSWORD", "0012345")
+    assert rabbit_credentials() == ("on", "0012345")
+
+
 # ── vhost isolation ──────────────────────────────────────────────────────
 def test_vhost_defaults_to_the_product_name() -> None:
     assert require_isolated_vhost("widgets") == "widgets"

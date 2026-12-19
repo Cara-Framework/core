@@ -122,12 +122,8 @@ class Command:
     def _get_watch_paths(self):
         """Get all paths that should be watched for changes."""
 
-        watch_paths = []
-
         # 1. Core commands path
-        core_path = self._get_core_commands_path()
-        if core_path:
-            watch_paths.append(core_path)
+        watch_paths = [self._get_core_commands_path()]
 
         # 2. Application directories to watch
         app_dirs = ["app", "config", "routes", "database/migrations"]
@@ -139,16 +135,13 @@ class Command:
 
         return watch_paths
 
-    def _get_core_commands_path(self):
-        """Get the path to core commands."""
-        try:
-            pkg = importlib.import_module("cara.commands.core")
-            path = getattr(pkg, "__path__", [None])[0]
-            if path and os.path.isdir(path):
-                return path
-        except ImportError:
-            pass
-        return None
+    def _get_core_commands_path(self) -> str:
+        """Directory of the core command package.
+
+        ``loader.load()`` imported this package in ``__init__`` and raises if
+        it cannot; there is no ImportError left to absorb here.
+        """
+        return importlib.import_module(self.loader.package).__path__[0]
 
     def reload(self):
         """Reload the command system."""

@@ -14,16 +14,6 @@ class PostgresGrammar(BaseGrammar):
         "COUNT": "COUNT",
     }
 
-    join_keywords = {
-        "inner": "INNER JOIN",
-        "join": "INNER JOIN",
-        "outer": "OUTER JOIN",
-        "left": "LEFT JOIN",
-        "right": "RIGHT JOIN",
-        "left_inner": "LEFT INNER JOIN",
-        "right_inner": "RIGHT INNER JOIN",
-    }
-
     column_strings = {
         "select": '{table}."{column}"{alias}{separator}',
         "select_all": "{table}.*{separator}",

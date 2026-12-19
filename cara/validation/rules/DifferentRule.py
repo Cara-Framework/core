@@ -13,8 +13,7 @@ class DifferentRule(BaseRule):
         other = params.get("different")
         if not other:
             return True
-        data = params.get("_data", {})
-        return value != data.get(other)
+        return value != self.referenced(params, "different", other)
 
     def default_message(self, field: str, params: dict[str, Any]) -> str:
         attr = MessageFormatter.format_attribute_name(field)

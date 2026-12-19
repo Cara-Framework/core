@@ -288,3 +288,33 @@ def test_resolving_a_service_from_the_container_is_not_a_repository_reach(tmp_pa
     )
 
     assert FlowLaw.scan(manifest) == []
+
+
+def test_a_lookup_on_the_container_a_call_returns_is_a_container_lookup(tmp_path):
+    """``app()`` with no argument returns the container, so ``app().make(...)``
+    is ``app(...)`` one hop later. The callee renderer dropped a Call receiver,
+    the call read as a bare ``make`` and the repository reach passed."""
+    manifest = make_manifest(tmp_path)
+    write(
+        tmp_path / "app" / "controllers" / "OrderController.py",
+        "class OrderController:\n"
+        "    def show(self):\n"
+        "        return app().make('OrderRepository')\n",
+    )
+
+    findings = FlowLaw.scan(manifest)
+
+    assert len(findings) == 1
+    assert "app().make" in findings[0].message
+
+
+def test_a_make_on_some_other_call_result_still_needs_a_repository(tmp_path):
+    manifest = make_manifest(tmp_path)
+    write(
+        tmp_path / "app" / "controllers" / "OrderController.py",
+        "class OrderController:\n"
+        "    def show(self):\n"
+        "        return factory().make('OrderSummary')\n",
+    )
+
+    assert FlowLaw.scan(manifest) == []

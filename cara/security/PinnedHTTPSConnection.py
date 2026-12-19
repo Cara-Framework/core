@@ -13,16 +13,60 @@ bounded before the bytes reach the caller.
 from __future__ import annotations
 
 import http.client
+import queue
 import socket
 import ssl
+import threading
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
+from typing import Any
 from urllib.parse import urljoin, urlsplit
 
 from cara.security.OutboundUrl import resolve_outbound_url
+from cara.security.OutboundUrlLookupFailed import OutboundUrlLookupFailed
 from cara.security.UnsafeOutboundUrl import UnsafeOutboundUrl
 
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+
+
+def _lookup_before(deadline: float) -> Callable[..., list[tuple]]:
+    """``getaddrinfo`` that gives up at ``deadline``.
+
+    ``getaddrinfo`` has no timeout of its own (the system resolver's retry
+    schedule runs to tens of seconds), so the lookup runs on a worker
+    thread and the caller stops waiting when the budget is spent. The
+    thread finishes on the resolver's own schedule; nothing waits for it.
+    It is a DAEMON thread, not an executor worker: ``concurrent.futures``
+    joins its workers at interpreter exit, so an abandoned lookup held a
+    worker or API shutdown open until the resolver gave up.
+    The ``TimeoutError`` is an ``OSError``: the gate reads it as a lookup
+    that did not answer.
+    """
+
+    def resolve(host: str, port: object, **kwargs: object) -> list[tuple]:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("dns lookup deadline exceeded")
+        # Read at call time, never bound: tests and green threads replace it.
+        lookup = socket.getaddrinfo
+        answer: queue.SimpleQueue[tuple[bool, Any]] = queue.SimpleQueue()
+
+        def run() -> None:
+            try:
+                answer.put((True, lookup(host, port, **kwargs)))
+            except BaseException as exc:  # handed to the caller, re-raised there
+                answer.put((False, exc))
+
+        threading.Thread(target=run, name="cara-dns", daemon=True).start()
+        try:
+            ok, value = answer.get(timeout=remaining)
+        except queue.Empty:
+            raise TimeoutError("dns lookup deadline exceeded") from None
+        if ok:
+            return value
+        raise value
+
+    return resolve
 
 
 def _time_left(deadline: float, timeout: float) -> float:
@@ -195,9 +239,26 @@ def download_public_https(
 
     current = str(url or "").strip()
     for redirect_count in range(int(max_redirects) + 1):
-        safe_url, hostname, addresses = resolve_outbound_url(
-            current, label=label, allowed_schemes=("https",), allowed_ports=(443,)
-        )
+        if time.monotonic() >= deadline:
+            raise UnsafeOutboundUrl(f"{label} timed out")
+        try:
+            # One lookup per hop, inside the budget: the gate's own DNS sweep
+            # is skipped (``resolve_dns=False``) because the pinning lookup
+            # resolves and judges every answer it returns itself.
+            safe_url, hostname, addresses = resolve_outbound_url(
+                current,
+                label=label,
+                allowed_schemes=("https",),
+                allowed_ports=(443,),
+                resolve_dns=False,
+                resolver=_lookup_before(deadline),
+            )
+        except OutboundUrlLookupFailed as unresolved:
+            # ``_lookup_before`` gave up at the deadline: the budget ran out,
+            # the same answer a slow connect or a dripped body gets.
+            if isinstance(unresolved.__cause__, TimeoutError):
+                raise UnsafeOutboundUrl(f"{label} timed out") from None
+            raise
         last_connect_error: Exception | None = None
         connection = response = None
         for address in addresses:

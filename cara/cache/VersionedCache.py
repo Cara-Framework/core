@@ -11,14 +11,13 @@ Two operations recur verbatim at every version-stamped site an app
 grows (brand/category caches, per-user notification/wishlist/history
 stamps, ...):
 
-* **read** — ``Cache.increment(key, 0, ttl)``. Counter keys are written
-  by Redis ``INCRBY`` under the driver's dedicated counter namespace.
-  ``increment(key, 0, ttl)`` is the canonical "read counter" idiom: it
-  preserves the atomic counter representation and materialises a missing
-  key deterministically as 0 (with the TTL written on first touch so a
-  later bump can't orphan entries by resetting the TTL).
+* **read** — ``Cache.stamp(key, 0, ttl)``. Stamps are written by Redis
+  ``INCRBY`` under the driver's dedicated counter namespace. A missing
+  stamp (first touch, TTL lapse, eviction) is seeded ABOVE every value it
+  held before, never at 0: a stamp that came back to an old number would
+  re-name entries written under it that are still alive.
 
-* **bump** — ``Cache.increment(key, 1, ttl)``. Atomic Redis ``INCRBY``,
+* **bump** — ``Cache.stamp(key, 1, ttl)``. Atomic Redis ``INCRBY``,
   so two concurrent mutations can't lose a bump the way a ``Cache.get``
   + ``Cache.put`` read-modify-write could (a TOCTOU race that left
   stale aggregates through the next TTL window).
@@ -72,16 +71,20 @@ class VersionedCache:
         return int(ttl() if callable(ttl) else ttl)
 
     def read(self) -> int:
-        """Current stamp. Materialises a missing key as 0.
+        """Current stamp. Materialises a missing key, seeded above every
+        value it held before (``Cache.stamp``).
 
-        ``Cache.increment(key, 0, ttl)`` — never ``Cache.get`` (values and
-        counters intentionally occupy separate Redis namespaces).
+        ``Cache.stamp(key, 0, ttl)`` — never ``Cache.get`` (values and
+        counters intentionally occupy separate Redis namespaces), and never
+        ``Cache.increment``: a counter recreated at 0 after its TTL or an
+        eviction re-names entries written under an earlier 0, 1, 2 ... that
+        may still be alive, and serves them as current after a bump.
         """
-        return int(Cache.increment(self._key, 0, self._resolve_ttl()))
+        return int(Cache.stamp(self._key, 0, self._resolve_ttl()))
 
     def bump(self) -> int:
-        """Atomically advance the stamp by one (Redis ``INCRBY``)."""
-        return int(Cache.increment(self._key, 1, self._resolve_ttl()))
+        """Atomically advance the stamp by one (``Cache.stamp``)."""
+        return int(Cache.stamp(self._key, 1, self._resolve_ttl()))
 
     def read_or_none(self) -> int | None:
         """Current stamp, or ``None`` when the cache cannot answer.

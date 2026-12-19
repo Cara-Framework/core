@@ -6,6 +6,7 @@ from typing import Any
 
 from cara.facades import Log
 from cara.middleware.Middleware import Middleware
+from cara.security import scope_client_ip
 from cara.support import mask_ip
 from cara.websocket import Socket
 
@@ -20,13 +21,17 @@ class LogWSRequests(Middleware):
     async def handle(
         self, socket: Socket, next_fn: Callable[[Any], Awaitable[Any]]
     ) -> Any:
-        client = socket.scope.get("client")
-        if client and isinstance(client, (tuple, list)) and len(client) == 2:
-            ip, port = client
-        else:
-            ip, port = "-", "-"
+        # The client through the trusted-proxy walk, the address the
+        # handshake throttle keys on: behind the edge proxy the scope's peer
+        # is the proxy, one address for every connection. The peer's port
+        # belongs to the client only when the peer IS the client.
+        scope = socket.scope or {}
+        ip = scope_client_ip(scope)
+        client = scope.get("client")
+        peer = client[0] if isinstance(client, (tuple, list)) and client else None
+        port = client[1] if ip is not None and ip == peer and len(client) == 2 else "-"
 
-        masked = mask_ip(str(ip)) if ip != "-" else "-"
+        masked = mask_ip(str(ip)) if ip else "-"
         path = socket.path
         started = time.perf_counter()
         # Routine connect/close are debug-level — per-connection traffic would

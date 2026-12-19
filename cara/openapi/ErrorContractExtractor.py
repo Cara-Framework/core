@@ -45,6 +45,7 @@ class ErrorContractExtractor:
         # a build, for one answer). Read once per extractor, like
         # ``ControllerContractExtractor._reach``.
         self._scanned: tuple[list[ErrorDiscriminator], list[str]] | None = None
+        self._class_statuses: dict[str, int] | None = None
 
     def extract(self) -> list[ErrorDiscriminator]:
         """Every discriminator, sorted by ``type``."""
@@ -86,10 +87,11 @@ class ErrorContractExtractor:
                 f"{resolved} ({source})"
             )
 
+        class_statuses = self._resolved_class_statuses()
         for path in self._source_files():
             tree = _parse_source(path)
             label = path.name
-            self._scan_classes(tree, label, register)
+            self._scan_classes(tree, label, register, class_statuses)
             self._scan_emissions(tree, label, register, untyped)
             self._scan_literal_bodies(tree, label, register)
 
@@ -113,20 +115,21 @@ class ErrorContractExtractor:
         a ``raise`` of it answers (``ControllerContractExtractor``). An
         application class of the same name as a framework one wins: it is the
         one the application raises."""
+        return dict(self._resolved_class_statuses())
+
+    def _resolved_class_statuses(self) -> dict[str, int]:
+        """The one inheritance-resolved ``class -> status`` map, read once:
+        ``exception_statuses()`` answers it and ``_scan_classes`` lends it to
+        the bodies a class builds without a ``status_code`` of its own."""
+        if self._class_statuses is not None:
+            return self._class_statuses
         classes: dict[str, tuple[int | None, tuple[str, ...]]] = {}
         for path in self._files_in_root_order():
             tree = _parse_source(path)
             for cls in (
                 node for node in _statements(tree) if isinstance(node, ast.ClassDef)
             ):
-                raw = _class_constant(cls, "status_code")
-                own = raw if isinstance(raw, int) and not isinstance(raw, bool) else None
-                bases = tuple(
-                    base.id if isinstance(base, ast.Name) else base.attr
-                    for base in cls.bases
-                    if isinstance(base, (ast.Name, ast.Attribute))
-                )
-                classes[cls.name] = (own, bases)
+                classes[cls.name] = (_own_status(cls), _base_names(cls))
 
         def status_of(name: str, seen: frozenset[str]) -> int | None:
             if name not in classes or name in seen:
@@ -140,11 +143,12 @@ class ErrorContractExtractor:
                     return inherited
             return None
 
-        return {
+        self._class_statuses = {
             name: status
             for name in sorted(classes)
             if (status := status_of(name, frozenset())) is not None
         }
+        return self._class_statuses
 
     def _source_files(self) -> list[Path]:
         return sorted(self._files_in_root_order())
@@ -162,15 +166,27 @@ class ErrorContractExtractor:
         return list(seen)
 
     @staticmethod
-    def _scan_classes(tree: ast.AST, label: str, register) -> None:
+    def _scan_classes(
+        tree: ast.AST, label: str, register, class_statuses: dict[str, int]
+    ) -> None:
         """Typed exception classes: ``error_type``, handler fallbacks, bodies.
 
-        A class that declares ``status_code`` lends that status to the error
-        bodies it builds, which is the only place those two facts sit together.
+        A class lends its status to the error bodies it builds, which is the
+        only place those two facts sit together: its own ``status_code``, else
+        the one it inherits (``ChannelMerged(EntityNotFound)`` answers 404, and
+        its ``channel_merged`` body was published with no status at all).
         """
         for cls in (node for node in _statements(tree) if isinstance(node, ast.ClassDef)):
-            raw_status = _class_constant(cls, "status_code")
-            status = raw_status if isinstance(raw_status, int) else None
+            status = _own_status(cls)
+            if status is None:
+                status = next(
+                    (
+                        class_statuses[base]
+                        for base in _base_names(cls)
+                        if base in class_statuses
+                    ),
+                    None,
+                )
             declared = _class_constant(cls, "error_type")
             if isinstance(declared, str):
                 register(f"{label}:{cls.name}", declared, status)
@@ -239,3 +255,17 @@ class ErrorContractExtractor:
             error_type = _dict_string(payload, "type")
             if error_type and _has_key(payload, "error"):
                 register(label, error_type, None)
+
+
+def _own_status(cls: ast.ClassDef) -> int | None:
+    """The ``status_code`` ``cls`` states in its own body."""
+    raw = _class_constant(cls, "status_code")
+    return raw if isinstance(raw, int) and not isinstance(raw, bool) else None
+
+
+def _base_names(cls: ast.ClassDef) -> tuple[str, ...]:
+    return tuple(
+        base.id if isinstance(base, ast.Name) else base.attr
+        for base in cls.bases
+        if isinstance(base, (ast.Name, ast.Attribute))
+    )

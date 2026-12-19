@@ -5,14 +5,36 @@ from __future__ import annotations
 from cara.exceptions import InvalidArgumentException
 
 
+def _collection_values_of(self):
+    """The items the collection walks: a keyed collection's VALUES.
+
+    ``group_by`` / ``key_by`` / ``count_by`` / ``map_with_keys`` /
+    ``pluck(value, key)`` answer a dict-backed collection. Walked bare, a dict
+    yields its KEYS: ``key_by(...).to_array()`` lost the rows,
+    ``count_by().sum()`` added the keys. Every method that walks, measures or
+    positions the items reads them here; ``keys()``, ``items()`` and item
+    access keep the keys.
+    """
+    if isinstance(self._items, dict):
+        return list(self._items.values())
+    return self._items
+
+
+def _collection_pairs(self):
+    """``(key, value)`` pairs: the dict keys, or the list positions."""
+    if isinstance(self._items, dict):
+        return list(self._items.items())
+    return enumerate(self._items)
+
+
 def _collection_iter(self):
     """
     Allows the collection to be iterated over.
 
     Yields:
-        Each item in the collection.
+        Each item in the collection (a keyed collection's values).
     """
-    yield from self._items
+    yield from self._values()
 
 
 def _collection_getitem(self, item):
@@ -20,13 +42,13 @@ def _collection_getitem(self, item):
     Gets an item from the collection by key.
 
     Args:
-        item: The key to get.
+        item: The key to get, or a slice of positions.
 
     Returns:
-        The item at the key.
+        The item at the key, or a new Collection of the sliced values.
     """
     if isinstance(item, slice):
-        return self.__class__(self._items[item])
+        return self.__class__(self._values()[item])
 
     return self._items[item]
 
@@ -195,9 +217,10 @@ def _collection_nth(self, step, offset=0):
     Returns:
         New collection with every n-th element
     """
+    values = self._values()
     items = []
-    for i in range(offset, len(self._items), step):
-        items.append(self._items[i])
+    for i in range(offset, len(values), step):
+        items.append(values[i])
     return self.__class__(items)
 
 
@@ -215,9 +238,10 @@ def _collection_sliding(self, size=2, step=1):
     if size <= 0:
         return self.__class__([])
 
+    values = self._values()
     windows = []
-    for i in range(0, len(self._items) - size + 1, step):
-        windows.append(self.__class__(self._items[i : i + size]))
+    for i in range(0, len(values) - size + 1, step):
+        windows.append(self.__class__(values[i : i + size]))
 
     return self.__class__(windows)
 
@@ -236,15 +260,15 @@ def _collection_pad(self, target_size, value):
     # A negative size pads on the LEFT to its absolute value. Comparing the
     # signed size to the length returned early for every negative size, so
     # the left-pad branch below could never run.
-    current_size = len(self._items)
-    padding_size = abs(target_size) - current_size
+    values = list(self._values())
+    padding_size = abs(target_size) - len(values)
     if padding_size <= 0:
-        return self.__class__(self._items[:])
+        return self.__class__(values)
 
     padding = [value] * padding_size
     if target_size > 0:
-        return self.__class__(self._items + padding)
-    return self.__class__(padding + self._items)
+        return self.__class__(values + padding)
+    return self.__class__(padding + values)
 
 
 def _collection_items(self):
@@ -272,7 +296,7 @@ def _collection_ensure(self, *types):
     Raises:
         ValueError: If any item is not of the specified types.
     """
-    for item in self._items:
+    for item in self:
         if not isinstance(item, types):
             raise InvalidArgumentException(f"Item {item} is not of type {types}")
 
@@ -341,7 +365,7 @@ def _collection_concat(self, items):
     else:
         appended = list(items)
 
-    return self.__class__(list(self._items) + appended)
+    return self.__class__(list(self._values()) + appended)
 
 
 def _collection_when_empty(self, callback, default=None):

@@ -137,6 +137,16 @@ class MakesBodyParsing:
             more = True
             while more:
                 message = await self.receive()
+                if message.get("type") != "http.request":
+                    # ``http.disconnect`` before ``more_body`` went false: the
+                    # client left mid-body and the server dropped what it had
+                    # buffered. What arrived is a cut body, not a short one —
+                    # parsed, ``qty=100`` reads as ``qty=10`` and a multipart
+                    # upload loses its last fields without an error.
+                    self._body_consumed = True
+                    raise BadRequestException(
+                        "The connection closed before the request body was complete."
+                    )
                 chunk = message.get("body", b"")
 
                 # Size check fires BEFORE the chunk is added to the
@@ -163,6 +173,7 @@ class MakesBodyParsing:
 
                 more = message.get("more_body", False)
         except BadRequestException, PayloadTooLargeException:
+            # (A cut body marked itself consumed above: its stream is gone.)
             # Don't mark the body consumed on a size-cap violation —
             # the request is going to 4xx and ``_body`` was never
             # assigned, so a future ``_read_body`` call from a
@@ -205,6 +216,16 @@ class MakesBodyParsing:
         except (ValueError, RecursionError) as exc:
             raise BadRequestException(f"Invalid JSON body: {exc}") from exc
 
+    async def _json_input(self) -> Any:
+        """The JSON body as handler INPUT (``all``, ``json_dict``, ``json_object``).
+
+        :meth:`json` is the parse alone — what a middleware peeks with, and
+        a raw-body door after it must still get its bytes. A request class
+        that refuses input before a handler binds it does so here, on every
+        input read, never in the parse.
+        """
+        return await self.json()
+
     async def json_dict(self) -> dict[str, Any]:
         """Parse JSON body, always returning a dict.
 
@@ -217,7 +238,7 @@ class MakesBodyParsing:
         If the body parses to a non-dict (e.g. a list or scalar),
         returns an empty dict instead of raising.
         """
-        data = await self.json()
+        data = await self._json_input()
         return data if isinstance(data, dict) else {}
 
     async def json_object(self) -> dict[str, Any]:
@@ -237,7 +258,7 @@ class MakesBodyParsing:
         report two different error types depending on which endpoint received
         it.
         """
-        data = await self.json()
+        data = await self._json_input()
         if data is None:
             return {}
         if not isinstance(data, dict):
@@ -245,8 +266,13 @@ class MakesBodyParsing:
         return data
 
     def _validate_multipart_structure(self, content_type: str) -> bytes | None:
-        """Validate multipart content type and extract boundary."""
-        if "multipart/form-data" not in content_type:
+        """Validate multipart content type and extract boundary.
+
+        The media type is compared case-insensitively, as ``all()`` routes
+        it (``Multipart/Form-Data`` is the same type); the boundary is read
+        from the header as sent, because its value is case-sensitive.
+        """
+        if self._media_type(content_type) != "multipart/form-data":
             return None
 
         try:
@@ -284,8 +310,10 @@ class MakesBodyParsing:
         if filename in dangerous_names:
             raise BadRequestException(f"Invalid filename: '{filename}'")
 
-        # Check for path traversal in filename
-        if "/" in filename or "\\" in filename or ".." in filename:
+        # A path separator makes the name a path. ``..`` is a traversal only
+        # as a whole segment, and with no separator allowed that segment is
+        # the whole name (refused above): ``shoe..front.jpg`` is a name.
+        if "/" in filename or "\\" in filename:
             raise BadRequestException(
                 f"Filename contains invalid characters: '{filename}'"
             )
@@ -330,7 +358,7 @@ class MakesBodyParsing:
         # application/x-www-form-urlencoded is a form body too — routing
         # it into the multipart branch used to bail at boundary
         # validation and silently drop every form field.
-        if "application/x-www-form-urlencoded" in content_type.lower():
+        if self._media_type(content_type) == "application/x-www-form-urlencoded":
             raw = await self._read_body()
             if raw:
                 self._form_params = QueryStringParser().parse(
@@ -580,12 +608,10 @@ class MakesBodyParsing:
         result: dict[str, Any] = dict(self._input.all_as_values())
 
         # Check content type to avoid race condition between form() and json()
-        content_type = self.header("content-type", "").lower()
+        content_type = self.header("content-type", "")
+        media_type = self._media_type(content_type)
 
-        if (
-            "multipart/form-data" in content_type
-            or "application/x-www-form-urlencoded" in content_type
-        ):
+        if media_type in ("multipart/form-data", "application/x-www-form-urlencoded"):
             # Handle as form data. A refused body (bad boundary, too many
             # files, an oversized upload) fails here exactly as it fails
             # ``files()``: forgiving it ran a handler that only reads
@@ -605,7 +631,7 @@ class MakesBodyParsing:
             # ``Content-Type: application/json`` is a strong enough
             # signal that the client INTENDED to send JSON, so a
             # parse error is worth surfacing as a 400.
-            json_data = await self.json()
+            json_data = await self._json_input()
             if isinstance(json_data, dict):
                 result.update(json_data)
         else:
@@ -616,16 +642,26 @@ class MakesBodyParsing:
             # valid; 415 applies only when there is an actual representation.
             raw = await self._read_body()
             if raw:
-                declared = content_type.split(";", 1)[0].strip() or "missing"
                 raise UnsupportedMediaTypeException(
                     "Request body must use application/json, a +json media type, "
                     "application/x-www-form-urlencoded, or multipart/form-data.",
-                    received_media_type=declared,
+                    received_media_type=media_type or "missing",
                 )
 
         return result
 
     @staticmethod
-    def _is_json_media_type(content_type: str) -> bool:
-        media_type = content_type.split(";", 1)[0].strip().lower()
+    def _media_type(content_type: str) -> str:
+        """The media type of a Content-Type, without parameters, lower-cased.
+
+        The one reader every body branch uses: media types are
+        case-insensitive, so ``all()`` and the form parser must agree on
+        ``Multipart/Form-Data`` — when they did not, ``all()`` routed it to
+        the form parser and the parser read it as no form at all.
+        """
+        return content_type.split(";", 1)[0].strip().lower()
+
+    @classmethod
+    def _is_json_media_type(cls, content_type: str) -> bool:
+        media_type = cls._media_type(content_type)
         return media_type == "application/json" or media_type.endswith("+json")

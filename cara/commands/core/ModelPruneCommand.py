@@ -73,6 +73,10 @@ class ModelPruneCommand(CommandBase):
 
         models = self._discover_prunable_models()
         if not models:
+            if self.option("model"):
+                # The named model is missing or not prunable (said above):
+                # nothing the caller asked for was pruned.
+                return 1
             self.warning("No MakesPrunable models found to prune.")
             return
 
@@ -84,16 +88,26 @@ class ModelPruneCommand(CommandBase):
 
         rows = []
         grand_total = 0
+        failed = 0
         for model_cls in models:
             count = self._prune_one(model_cls, batch_size, pretend)
             if count is None:
                 rows.append((model_cls.__name__, "ERROR"))
+                failed += 1
                 continue
             grand_total += count
             rows.append((model_cls.__name__, str(count)))
 
         verb = "would prune" if pretend else "pruned"
         self.table(["Model", f"Rows {verb}"], rows)
+        if failed:
+            # One bad model does not stop the rest, but the run did not do
+            # what it was asked: a scheduler must not read it as success.
+            self.error(
+                f"{failed} of {len(models)} model(s) failed — {verb} {grand_total} "
+                "row(s) in the others."
+            )
+            return 1
         self.success(f"Done — {verb} {grand_total} row(s) across {len(models)} model(s).")
 
     # ── discovery ───────────────────────────────────────────────────────

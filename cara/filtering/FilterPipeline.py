@@ -23,6 +23,7 @@ identical behavior across every list endpoint.
 from __future__ import annotations
 
 import hashlib
+import json
 from collections.abc import Callable, Iterable
 from typing import Any
 
@@ -182,11 +183,12 @@ class FilterPipeline:
             ).paginate(limit=24, offset=0)
 
         The cache key is auto-derived from ``prefix`` +
-        ``sort_name`` + ``limit`` + ``offset`` + the canonical
-        ``cache_key`` fragment. Two semantically identical requests
-        always collide on the same entry regardless of payload-key
-        insertion order — that property comes from
-        ``FilterSet.cache_key`` and the pipeline never invalidates it.
+        ``sort_name`` + ``limit`` + ``offset`` + the statement the
+        terminal runs (composed SQL and bindings, so the base builder's
+        tenant constraint is part of it). Two semantically identical
+        requests collide on the same entry regardless of payload-key
+        insertion order: ``FilterSet`` parses and applies its filters in
+        its own declared order.
 
         Args:
             prefix: Cache-key prefix (``"records"``, ``"feeds"``, …).
@@ -483,17 +485,32 @@ class _CachedPipeline:
 
     # ── Cache key derivation ───────────────────────────────────────
 
-    def _build_key(self, terminal: str, **terminal_args: Any) -> str:
+    def _build_key(self, terminal: str, builder: Any, **terminal_args: Any) -> str:
         """Compose a stable cache key for a given terminal invocation.
 
-        Format: ``{prefix}:{terminal}:{sort_name}:{kw}:{sha256(filter_cache_key)}``.
+        Format: ``{prefix}:{terminal}:{sort_name}:{kw}:{sha256(statement)}``.
 
-        The SHA-256 digest of the filter fragment keeps long key fragments
-        bounded (Redis keys have practical length limits) while
-        preserving the round-trip determinism contract.
+        The digest is of the statement the terminal runs — the composed
+        SQL with its bindings (``builder.dump_sql()``) — plus the eager
+        relations, which the SQL does not show, and the filter state's
+        own key: paginate's envelope reports ``filter_state`` /
+        ``cache_key``, and two filter states can compile to the same SQL
+        (a filter value that adds no clause). The builder's own
+        constraints are in it: ``pipeline(Model.where("workspace_id", W))``
+        keys each workspace apart. Hashing only the filter fragment served
+        workspace B the page cached for workspace A under the same filters.
+
+        The SHA-256 digest keeps the key bounded (Redis keys have
+        practical length limits); the statement is deterministic for a
+        given request, so two identical requests still share an entry.
         """
         kw = ":".join(f"{k}={v}" for k, v in sorted(terminal_args.items()))
-        digest = hashlib.sha256(self._pipe.cache_key.encode()).hexdigest()
+        sql, bindings = builder.dump_sql(pretty=False)
+        statement = json.dumps(
+            [sql, list(bindings), self._pipe.relations, self._pipe.cache_key],
+            default=str,
+        )
+        digest = hashlib.sha256(statement.encode()).hexdigest()
         sort = self._pipe.sort_name or "default"
         return f"{self._prefix}:{terminal}:{sort}:{kw}:{digest}"
 
@@ -513,7 +530,13 @@ class _CachedPipeline:
         # Lazy import keeps ``cara.facades`` out of the import path
         # for tests that stub Cara — only invoked when actually caching.
 
-        key = self._build_key("paginate", limit=limit, offset=offset)
+        key = self._build_key(
+            "paginate",
+            self._pipe._fully_composed(),
+            limit=limit,
+            offset=offset,
+            resource=_qualified_name(resource),
+        )
         return Cache.remember(
             key,
             self._ttl,
@@ -527,7 +550,10 @@ class _CachedPipeline:
             return self._pipe.count()
 
         return Cache.remember(
-            self._build_key("count"), self._ttl, self._pipe.count, strict=False
+            self._build_key("count", self._pipe._with_filters()),
+            self._ttl,
+            self._pipe.count,
+            strict=False,
         )
 
     def get(self, *, limit: int | None = None, offset: int | None = None) -> list[Any]:
@@ -551,7 +577,9 @@ class _CachedPipeline:
             return self._pipe.get(limit=limit, offset=offset)
 
         return Cache.remember(
-            self._build_key("get", limit=limit, offset=offset),
+            self._build_key(
+                "get", self._pipe._fully_composed(), limit=limit, offset=offset
+            ),
             self._ttl,
             lambda: self._pipe.get(limit=limit, offset=offset),
             strict=False,
@@ -575,6 +603,13 @@ class _CachedPipeline:
     @property
     def cache_key(self) -> str:
         return self._pipe.cache_key
+
+
+def _qualified_name(resource: type | None) -> str:
+    """The resource class a cached page was serialised with, for its key."""
+    if resource is None:
+        return "none"
+    return f"{resource.__module__}.{resource.__qualname__}"
 
 
 def pipeline(

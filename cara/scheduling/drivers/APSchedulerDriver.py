@@ -159,11 +159,14 @@ def _job_error_listener(event) -> None:
             category="scheduler",
         )
         if event.traceback:
+            # The traceback rides ``exc_info`` (written multi-line, as a
+            # traceback is), not a ``%s`` argument: the logger escapes the
+            # line breaks of every argument.
             Log.debug(
-                "Scheduled job '%s' traceback:\n%s",
+                "Scheduled job '%s' traceback:",
                 event.job_id,
-                event.traceback,
                 category="scheduler",
+                exc_info=event.exception,
             )
     else:
         Log.debug(

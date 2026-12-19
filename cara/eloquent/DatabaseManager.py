@@ -9,6 +9,7 @@ from cara.exceptions import ConfigurationException, ConnectionNotRegisteredExcep
 
 from .connections import ConnectionResolver
 from .connections.ConnectionResolver import _get_registry
+from .Isolation import Isolation
 
 _logger = logging.getLogger("cara.database")
 
@@ -258,11 +259,23 @@ class DatabaseManager:
         self._release_pinned_connection(connection)
 
     @contextmanager
-    def transaction(self, connection=None):
-        """Context manager for transaction handling"""
+    def transaction(self, connection=None, *, isolation: Isolation | None = None):
+        """Context manager for transaction handling.
+
+        With ``isolation`` every statement of the transaction reads at that
+        level (``Isolation.REPEATABLE_READ``: ONE snapshot, so reads cannot
+        straddle a change committed in between). A write that loses to a
+        concurrent one fails the transaction (SQLSTATE 40001) like any other
+        error. The level is the transaction's own, set before its first
+        statement: opened inside a caller's transaction, the block is a
+        savepoint of it and reads as that transaction reads. Without it: the
+        plain BEGIN, as ever. Inside ``read_snapshot()`` the transaction
+        reads the block's snapshot at repeatable read; another level is
+        refused. On SQLite every transaction is serializable; the level
+        changes no statement."""
         connection_name = self._resolve_connection_name(connection)
         resolver = self._ensure_resolver()
-        with resolver.transaction(connection_name):
+        with resolver.transaction(connection_name, isolation=isolation):
             yield self
 
     @contextmanager

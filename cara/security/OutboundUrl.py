@@ -30,7 +30,9 @@ timeout and inherits the system resolver's full retry schedule, so a
 black-hole resolver would stall the event loop for tens of seconds.
 
 Every failure path — parse error, DNS failure, malformed answer — is a
-rejection. Default-deny is the point.
+rejection. Default-deny is the point. A failed LOOKUP is a rejection of
+its own type (:class:`OutboundUrlLookupFailed`): the destination was not
+judged, so a caller that keeps state about it must not retire it.
 """
 
 from __future__ import annotations
@@ -42,6 +44,7 @@ from collections.abc import Callable, Iterable
 from urllib.parse import urlsplit
 
 from cara.context import ExecutionContext
+from cara.security.OutboundUrlLookupFailed import OutboundUrlLookupFailed
 from cara.security.UnsafeOutboundUrl import UnsafeOutboundUrl
 
 #: Per-call DNS budget for the async variants. ``getaddrinfo`` has no
@@ -166,36 +169,71 @@ def parse_host_allowlist(value: str | Iterable[str] | None) -> tuple[str, ...]:
 
     A ``*.example.com`` token permits subdomains but NOT the apex.
     Schemes, paths, ports, bare ``*`` and loopback-ish names are invalid
-    entries and are dropped rather than broadening the policy. Returns
-    ``()`` for an empty input — the caller decides whether an empty
-    allowlist means "no restriction" or "deny everything".
+    entries and are dropped rather than broadening the policy; a policy read
+    from configuration must name them first
+    (:func:`unreadable_host_allowlist_tokens`), because dropping them
+    NARROWS the policy without a word. Returns ``()`` for an empty input —
+    the caller decides whether an empty allowlist means "no restriction" or
+    "deny everything".
     """
+    normalized = [
+        entry
+        for entry in (_allowlist_entry(token) for token in _allowlist_tokens(value))
+        if entry is not None
+    ]
+    return tuple(dict.fromkeys(normalized))
+
+
+def unreadable_host_allowlist_tokens(
+    value: str | Iterable[str] | None,
+) -> tuple[str, ...]:
+    """The tokens :func:`parse_host_allowlist` would drop, as written.
+
+    A configured ``https://fcm.googleapis.com`` or ``host:443`` is not a
+    host the operator chose to forbid; it is a typo. Read silently, it
+    shrinks the policy, and a gate that then refuses every host reads as
+    "this destination is unsafe". Configuration loaders refuse to boot on
+    a non-empty answer.
+    """
+    return tuple(
+        token.strip()
+        for token in _allowlist_tokens(value)
+        if token.strip() and _allowlist_entry(token) is None
+    )
+
+
+def _allowlist_tokens(value: str | Iterable[str] | None) -> tuple[str, ...]:
     if value is None:
         return ()
-    candidates = tuple(value.split(",")) if isinstance(value, str) else tuple(value or ())
+    candidates = value.split(",") if isinstance(value, str) else (value or ())
+    return tuple(str(candidate or "") for candidate in candidates)
 
-    normalized: list[str] = []
-    for candidate in candidates:
-        token = str(candidate or "").strip().lower().rstrip(".")
-        wildcard = token.startswith("*.")
-        base = token[2:] if wildcard else token
-        if (
-            not base
-            or token == "*"
-            or "://" in token
-            or "/" in token
-            or ":" in token
-            or "*" in base
-            or base in LOOPBACK_HOSTNAMES
-            or base.endswith((".localhost", ".local", ".internal"))
-        ):
-            continue
-        try:
-            base = base.encode("idna").decode("ascii")
-        except UnicodeError:
-            continue
-        normalized.append(f"*.{base}" if wildcard else base)
-    return tuple(dict.fromkeys(normalized))
+
+def _allowlist_entry(candidate: str) -> str | None:
+    """One normalized policy entry, or ``None`` when the token is not one.
+
+    An empty token (``a,,b``, a trailing comma) is ``None`` too; only
+    :func:`unreadable_host_allowlist_tokens` tells it apart.
+    """
+    token = candidate.strip().lower().rstrip(".")
+    wildcard = token.startswith("*.")
+    base = token[2:] if wildcard else token
+    if (
+        not base
+        or token == "*"
+        or "://" in token
+        or "/" in token
+        or ":" in token
+        or "*" in base
+        or base in LOOPBACK_HOSTNAMES
+        or base.endswith((".localhost", ".local", ".internal"))
+    ):
+        return None
+    try:
+        base = base.encode("idna").decode("ascii")
+    except UnicodeError:
+        return None
+    return f"*.{base}" if wildcard else base
 
 
 def host_matches_allowlist(host: str, allowlist: Iterable[str]) -> bool:
@@ -206,6 +244,20 @@ def host_matches_allowlist(host: str, allowlist: Iterable[str]) -> bool:
         else host == pattern
         for pattern in allowlist
     )
+
+
+class _LookupFailedReason(str):
+    """A rejection reason given because the resolver failed, not because
+    of what it answered. The text is the ordinary DNS-sweep sentence; the
+    type is what :func:`assert_outbound_url_safe` turns into
+    :class:`OutboundUrlLookupFailed`."""
+
+    lookup_error: OSError
+
+    def __new__(cls, text: str, lookup_error: OSError) -> _LookupFailedReason:
+        reason = super().__new__(cls, text)
+        reason.lookup_error = lookup_error
+        return reason
 
 
 def outbound_url_reason(
@@ -227,7 +279,9 @@ def outbound_url_reason(
     The reason strings are safe to show the user who supplied the URL:
     they echo only that user's own input, never what the resolver
     answered. Callers that need a typed failure use
-    :func:`assert_outbound_url_safe`.
+    :func:`assert_outbound_url_safe`; a reason given because the resolver
+    failed reads the same but is the private ``_LookupFailedReason`` type,
+    which that function raises as :class:`OutboundUrlLookupFailed`.
     ``allow_non_public`` is the local-development escape hatch — it skips
     the address checks only, never the structural ones.
     """
@@ -320,8 +374,14 @@ def outbound_url_reason(
     resolve = resolver if resolver is not None else socket.getaddrinfo
     try:
         answers = resolve(host, None, type=socket.SOCK_STREAM)
-    except OSError, UnicodeError:
+    except UnicodeError:
         return rejected
+    except OSError as exc:
+        # The resolver did not answer (``EAI_AGAIN`` while the network
+        # restarts, a black-holed upstream): nothing was judged. Same words,
+        # its own type, so a caller keeping state can tell an outage from a
+        # verdict.
+        return _LookupFailedReason(rejected, exc)
 
     seen = False
     for answer in answers or []:
@@ -354,24 +414,29 @@ async def outbound_url_reason_async(
         return await asyncio.wait_for(
             ExecutionContext.run_in_thread(_check), timeout=float(dns_timeout)
         )
-    except TimeoutError:
-        return f"dns resolution timed out after {dns_timeout}s"
+    except TimeoutError as exc:
+        return _LookupFailedReason(f"dns resolution timed out after {dns_timeout}s", exc)
 
 
 def assert_outbound_url_safe(url: object, *, label: str = "url", **kwargs) -> None:
-    """Raise :class:`UnsafeOutboundUrl` when the URL fails the gate."""
-    reason = outbound_url_reason(url, **kwargs)
-    if reason is not None:
-        raise UnsafeOutboundUrl(f"{label}: {reason}")
+    """Raise :class:`UnsafeOutboundUrl` when the URL fails the gate, and
+    its :class:`OutboundUrlLookupFailed` subtype when the resolver failed."""
+    _raise_for(outbound_url_reason(url, **kwargs), label)
 
 
 async def assert_outbound_url_safe_async(
     url: object, *, label: str = "url", **kwargs
 ) -> None:
     """Async :func:`assert_outbound_url_safe` with a bounded DNS budget."""
-    reason = await outbound_url_reason_async(url, **kwargs)
-    if reason is not None:
-        raise UnsafeOutboundUrl(f"{label}: {reason}")
+    _raise_for(await outbound_url_reason_async(url, **kwargs), label)
+
+
+def _raise_for(reason: str | None, label: str) -> None:
+    if reason is None:
+        return
+    if isinstance(reason, _LookupFailedReason):
+        raise OutboundUrlLookupFailed(f"{label}: {reason}") from reason.lookup_error
+    raise UnsafeOutboundUrl(f"{label}: {reason}")
 
 
 def resolve_outbound_url(
@@ -392,11 +457,19 @@ def resolve_outbound_url(
 
     raw = str(url or "").strip()
     host = (urlsplit(raw).hostname or "").rstrip(".").lower()
+    # The sweep's own sentence, for the same reason it has one: a caller that
+    # skips the sweep (``resolve_dns=False``, one lookup per call) must not
+    # turn this lookup into an oracle telling "does not exist" from "exists
+    # internally".
+    rejected = (
+        f"{label}: hostname {host.encode('idna').decode('ascii')} "
+        "does not resolve to a public address"
+    )
     resolve = resolver if resolver is not None else socket.getaddrinfo
     try:
         answers = resolve(host, port, type=socket.SOCK_STREAM)
     except OSError as exc:
-        raise UnsafeOutboundUrl(f"{label}: hostname could not be resolved") from exc
+        raise OutboundUrlLookupFailed(rejected) from exc
 
     addresses = {
         str(answer[4][0]).split("%", 1)[0]
@@ -404,7 +477,7 @@ def resolve_outbound_url(
         if len(answer) > 4 and answer[4]
     }
     if not addresses or any(is_non_public_address(address) for address in addresses):
-        raise UnsafeOutboundUrl(f"{label}: hostname resolves to a non-public address")
+        raise UnsafeOutboundUrl(rejected)
     return raw, host, tuple(sorted(addresses))
 
 
@@ -420,4 +493,5 @@ __all__ = [
     "outbound_url_reason_async",
     "parse_host_allowlist",
     "resolve_outbound_url",
+    "unreadable_host_allowlist_tokens",
 ]

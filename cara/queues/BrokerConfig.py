@@ -108,8 +108,10 @@ def rabbit_credentials(access: str | None = None) -> tuple[str, str]:
     if access is not None and str(access).strip().lower() == "none":
         return _DISABLED_BROKER_CREDENTIAL, _DISABLED_BROKER_CREDENTIAL
 
-    username = env("RABBIT_USERNAME", "guest")
-    password = env("RABBIT_PASSWORD", "guest")
+    # Read as written (``str``): the type guess would turn a password
+    # ``0012345`` into ``12345`` and a username ``on`` into True.
+    username = env("RABBIT_USERNAME", "guest", str)
+    password = env("RABBIT_PASSWORD", "guest", str)
     if _is_production() and (username == "guest" or password == "guest"):
         raise RuntimeError(
             "RABBIT_USERNAME / RABBIT_PASSWORD must not be left at the "
@@ -185,12 +187,16 @@ def queue_signing_keyring() -> tuple:
     and consumer must share it — a keyring that differs between the two fails
     every signature check.
     """
+    # Every value read as written (``cast=False``): ids and keys are text,
+    # and ``env()``'s auto-cast would rename id ``01`` to ``1`` (stranding
+    # in-flight envelopes at rotation, the previous ids being JSON keys) and
+    # turn a digit-only key into an int.
     return require_signing_keyring(
-        active_key_id=env("QUEUE_SIGNING_KEY_ID", ""),
-        active_key=env("QUEUE_SIGNING_KEY", ""),
-        previous_keys=env("QUEUE_SIGNING_PREVIOUS_KEYS", None),
+        active_key_id=env("QUEUE_SIGNING_KEY_ID", "", cast=False),
+        active_key=env("QUEUE_SIGNING_KEY", "", cast=False),
+        previous_keys=env("QUEUE_SIGNING_PREVIOUS_KEYS", None, cast=False),
         disallowed={
-            "APP_KEY": env("APP_KEY", ""),
-            "CACHE_SIGNING_KEY": env("CACHE_SIGNING_KEY", ""),
+            "APP_KEY": env("APP_KEY", "", cast=False),
+            "CACHE_SIGNING_KEY": env("CACHE_SIGNING_KEY", "", cast=False),
         },
     )

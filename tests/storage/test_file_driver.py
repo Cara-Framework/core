@@ -6,7 +6,7 @@ import threading
 
 import pytest
 
-from cara.exceptions import StorageException
+from cara.exceptions import KeyNotFoundException, StorageException
 from cara.storage.drivers import FileDriver
 
 
@@ -152,3 +152,52 @@ def test_put_keeps_default_and_existing_permissions(tmp_path) -> None:
     driver.put("public/a.txt", b"two")
     assert stat.S_IMODE(stored.stat().st_mode) == 0o640
     assert stored.read_bytes() == b"two"
+
+
+def test_a_key_deleted_while_it_is_read_is_not_found_not_a_read_failure(
+    tmp_path, monkeypatch
+) -> None:
+    """A photo released (``ReleaseStoredPhotosJob``) between a reader's lookup
+    and its open is simply gone: the contract's "not found", never a
+    ``StorageException`` that a door turns into a 5xx."""
+    import builtins
+
+    driver = FileDriver(str(tmp_path / "store"))
+    driver.put("photos/7/a.jpg", b"jpeg")
+    stored = tmp_path / "store" / "photos" / "7" / "a.jpg"
+    real_open = builtins.open
+
+    def open_after_a_delete(path, *args, **kwargs):
+        if os.path.realpath(path) == os.path.realpath(stored) and stored.exists():
+            stored.unlink()
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", open_after_a_delete)
+
+    with pytest.raises(KeyNotFoundException):
+        driver.get("photos/7/a.jpg")
+
+
+def test_a_key_under_a_file_is_not_found(tmp_path) -> None:
+    driver = FileDriver(str(tmp_path / "store"))
+    driver.put("photos/a.jpg", b"jpeg")
+
+    with pytest.raises(KeyNotFoundException):
+        driver.get("photos/a.jpg/b.jpg")
+    assert driver.delete("photos/a.jpg/b.jpg") is False
+
+
+def test_a_delete_that_loses_the_race_answers_already_gone(tmp_path, monkeypatch) -> None:
+    driver = FileDriver(str(tmp_path / "store"))
+    driver.put("photos/7/a.jpg", b"jpeg")
+    stored = tmp_path / "store" / "photos" / "7" / "a.jpg"
+    real_remove = os.remove
+
+    def remove_after_a_rival(path, *args, **kwargs):
+        if os.path.realpath(path) == os.path.realpath(stored) and stored.exists():
+            stored.unlink()
+        return real_remove(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "remove", remove_after_a_rival)
+
+    assert driver.delete("photos/7/a.jpg") is False

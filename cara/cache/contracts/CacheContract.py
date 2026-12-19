@@ -130,6 +130,20 @@ class CacheContract:
         """
         raise NotImplementedError
 
+    def stamp(self, key: str, amount: int, ttl: int) -> int:
+        """Advance the version stamp at ``key`` by ``amount`` (0 reads it).
+
+        A stamp names cache entries (``...:v{stamp}:...``), so it must never
+        come back to a number it has held: an entry written under that number
+        may still be alive and would be served as current. A missing stamp is
+        therefore first seeded ABOVE every value it held before (the backend's
+        clock in microseconds), never at 0, and then advanced, in one atomic
+        step. Expiry and eviction can drop a stamp; neither can rewind it.
+        ``ttl`` applies on creation, as for :meth:`increment`. The stamp lives
+        in the counter namespace.
+        """
+        raise NotImplementedError
+
     def ttl(self, key: str) -> int | None:
         """Return the key's remaining expiry, or ``None`` when absent."""
         raise NotImplementedError

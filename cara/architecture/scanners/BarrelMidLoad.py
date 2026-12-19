@@ -15,11 +15,16 @@ the partial-init state. The fix is always mechanical, and always the same::
     from P import X          ->   from P.X import X
 
 The same fragility applies to an ANCESTOR barrel: a file in ``P.sub`` doing
-``from P import X`` is loaded BY ``P``'s init sweep, so ``P`` is mid-load by
-construction. One exemption, and it is structural rather than declared: a
-name the ancestor's ``__init__`` binds BEFORE it imports any other submodule
-of that package can never be observed half-built, so a deliberately
-first-pinned re-export stays legal.
+``from P import X`` can run while ``P.X`` itself is still executing. There is
+no exemption for a name the ancestor binds first: ``from .X import X`` on the
+barrel's first line RUNS ``X.py``, and anything ``X.py`` loads (a module of
+``P.sub`` included) asks for ``X`` before the barrel has bound it, so that
+import, too, receives the half-built submodule.
+
+A generated LAZY barrel (``_LAZY_EXPORTS = {"X": (".X", "X"), ...}``) collides
+the same way: while ``X.py`` is mid-load, the lazy lookup finds no ``X`` on the
+half-built submodule and the import falls back to ``sys.modules["P.X"]`` — the
+module again. Its table is read exactly like the eager ``from .X import X``.
 
 Two shapes are deliberately NOT findings. ``from . import X`` (no asname)
 binds a module ON PURPOSE — the module-object contract — and a name that does
@@ -47,17 +52,53 @@ from cara.architecture.Finding import Finding
 from cara.architecture.Manifest import Manifest
 
 
-def _class_reexports(package: Path) -> set[str]:
-    """Names the barrel binds via ``from .X import X`` — name == submodule.
+def _lazy_targets(node: ast.stmt) -> ast.Dict | None:
+    """The literal dict of a module-level ``_LAZY_EXPORTS`` assignment."""
+    if isinstance(node, ast.Assign) and len(node.targets) == 1:
+        target = node.targets[0]
+    elif isinstance(node, ast.AnnAssign):
+        target = node.target
+    else:
+        return None
+    if (
+        isinstance(target, ast.Name)
+        and target.id == "_LAZY_EXPORTS"
+        and isinstance(node.value, ast.Dict)
+    ):
+        return node.value
+    return None
 
-    Only a COLLIDING re-export is order-fragile; a namespace module exported
-    with ``from . import X`` is module-valued by design and stays out.
+
+def _class_reexports(package: Path) -> set[str]:
+    """Names the barrel exports from a submodule OF THE SAME NAME.
+
+    Two spellings bind that shape: the eager ``from .X import X`` and the lazy
+    table entry ``"X": (".X", "X")``. Only a COLLIDING re-export is
+    order-fragile; a namespace module exported with ``from . import X`` is
+    module-valued by design and stays out.
     """
     tree = parse(package / "__init__.py") if (package / "__init__.py").is_file() else None
     if tree is None:
         return set()
     names: set[str] = set()
     for node in tree.body:
+        table = _lazy_targets(node)
+        if table is not None:
+            for key, value in zip(table.keys, table.values, strict=True):
+                if (
+                    isinstance(key, ast.Constant)
+                    and isinstance(key.value, str)
+                    and isinstance(value, ast.Tuple)
+                    and len(value.elts) == 2
+                    and all(
+                        isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+                        for elt in value.elts
+                    )
+                    and value.elts[0].value == f".{key.value}"
+                    and value.elts[1].value == key.value
+                ):
+                    names.add(key.value)
+            continue
         if not isinstance(node, ast.ImportFrom) or node.level != 1 or node.module is None:
             continue
         for alias in node.names:
@@ -65,45 +106,6 @@ def _class_reexports(package: Path) -> set[str]:
             if node.module == exported and alias.name == exported:
                 names.add(exported)
     return names
-
-
-def _pinned_first_reexports(package: Path, dotted: str) -> set[str]:
-    """Colliding re-exports bound BEFORE the barrel loads any other submodule.
-
-    The window closes at the first import that can re-enter this package: a
-    relative import of a different submodule, or an absolute import under the
-    package's own dotted prefix. Foreign absolute imports (stdlib, framework)
-    cannot load this package's submodules, so they leave the window open.
-    """
-    tree = parse(package / "__init__.py") if (package / "__init__.py").is_file() else None
-    if tree is None:
-        return set()
-    pinned: set[str] = set()
-    for node in tree.body:
-        if isinstance(node, ast.ImportFrom):
-            if node.module == "__future__":
-                continue
-            if node.level >= 1:
-                if (
-                    node.level == 1
-                    and node.module
-                    and "." not in node.module
-                    and any(alias.name == node.module for alias in node.names)
-                ):
-                    pinned.add(node.module)
-                    continue
-                break
-            if node.module and (
-                node.module == dotted or node.module.startswith(dotted + ".")
-            ):
-                break
-        elif isinstance(node, ast.Import) and any(
-            alias.name == dotted or alias.name.startswith(dotted + ".")
-            for alias in node.names
-        ):
-            break
-        # Non-import statements (docstring, __all__, constants) are neutral.
-    return pinned
 
 
 def _is_test_file(path: Path, root: Path, rel: str) -> bool:
@@ -140,7 +142,6 @@ class BarrelMidLoad:
     def scan(manifest: Manifest) -> list[Finding]:
         deployable = manifest.roots.deployable
         reexports: dict[str, set[str]] = {}
-        pinned: dict[str, set[str]] = {}
 
         def colliding(package: str) -> set[str]:
             if package not in reexports:
@@ -148,13 +149,6 @@ class BarrelMidLoad:
                     deployable / package.replace(".", "/")
                 )
             return reexports[package]
-
-        def first_pinned(package: str) -> set[str]:
-            if package not in pinned:
-                pinned[package] = _pinned_first_reexports(
-                    deployable / package.replace(".", "/"), package
-                )
-            return pinned[package]
 
         findings: list[Finding] = []
         for root in manifest.roots.scan_dirs("barrel_mid_load"):
@@ -174,12 +168,9 @@ class BarrelMidLoad:
                     module = _absolute_module(node, own_package)
                     if module is None:
                         continue
-                    if module == own_package:
-                        unsafe = colliding(module)
-                    elif own_package.startswith(module + "."):
-                        unsafe = colliding(module) - first_pinned(module)
-                    else:
+                    if module != own_package and not own_package.startswith(module + "."):
                         continue
+                    unsafe = colliding(module)
                     findings.extend(
                         Finding(
                             rel,

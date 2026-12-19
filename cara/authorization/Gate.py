@@ -334,8 +334,19 @@ class Gate(GateContract):
 
     @staticmethod
     def _model_name(obj: Any) -> str | None:
+        """The policy key of a model class, a model instance or a model NAME.
+
+        A string is a model name (``Gate.policy("Product", ...)``,
+        ``can:update,product``), keyed like the class it names. Read as an
+        instance it was named ``"str"``: every string-named policy landed on
+        one key, the last registered replacing the others, and decided the
+        checks of every other resource. An empty name derives nothing, so
+        ``policy`` refuses it.
+        """
         if obj is None:
             return None
+        if isinstance(obj, str):
+            return obj.strip().lower() or None
         if isinstance(obj, type):
             return obj.__name__.lower()
         cls = getattr(obj, "__class__", None)

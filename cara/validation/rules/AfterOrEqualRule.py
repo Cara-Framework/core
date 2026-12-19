@@ -16,8 +16,11 @@ class AfterOrEqualRule(BaseRule):
         target = params.get("after_or_equal")
         if not target or value is None:
             return False
-        data = params.get("_data", {})
-        compare = _parse_date(data.get(target)) or _parse_date(target)
+        # A date literal is never looked up; anything else names a
+        # top-level field (see ``BaseRule.referenced``).
+        compare = _parse_date(target)
+        if compare is None:
+            compare = _parse_date(self.referenced(params, "after_or_equal", target))
         v = _parse_date(value)
         if compare is None or v is None:
             return False

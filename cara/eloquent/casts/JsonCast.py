@@ -7,6 +7,7 @@ import json
 from cara.support import json_dumps
 
 from .BaseCast import BaseCast
+from .JsonStringValue import JsonStringValue
 
 
 class JsonCast(BaseCast):
@@ -20,9 +21,13 @@ class JsonCast(BaseCast):
             # Empty/whitespace strings are null-equivalent — they
             # come back as NULL from many DB schemas via empty-string
             # default. Treat them as None instead of failing JSON
-            # parse and silently producing None anyway.
+            # parse and silently producing None anyway. The same holds
+            # for a decoded JSON string: a legacy ``'""'`` row reads as
+            # None on Postgres exactly as it does from SQLite's TEXT.
             if not value.strip():
                 return None
+            if isinstance(value, JsonStringValue):
+                return value
             try:
                 return json.loads(value)
             except ValueError, TypeError:
@@ -42,6 +47,10 @@ class JsonCast(BaseCast):
             return None
         if isinstance(value, str) and not value.strip():
             return None
+        if isinstance(value, JsonStringValue):
+            # A string read from a row is a value: written back, it stays a
+            # JSON string even when it looks like JSON text ("123").
+            return json_dumps(str(value))
 
         if isinstance(value, str):
             try:

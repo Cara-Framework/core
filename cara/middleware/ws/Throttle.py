@@ -20,7 +20,7 @@ a named bucket). The alias is registered in
 The implementation mirrors ``ThrottleRequests`` for parity:
 
   * IP resolution is gated on the same trusted-proxy CIDR
-    (``_is_trusted_proxy`` from ``cara.http.request.Request``) — an
+    (``cara.security.scope_client_ip``, shared with ``LogWSRequests``) — an
     attacker who can set ``X-Forwarded-For`` but isn't behind a
     trusted proxy is still bucketed under their real peer IP.
   * The bucket key includes the matched route's PATTERN so different
@@ -54,15 +54,14 @@ from __future__ import annotations
 import contextlib
 import json
 from collections.abc import Callable
-from typing import Any
 
 from cara.configuration import config
 from cara.context import ExecutionContext
 from cara.exceptions import ServiceUnavailableException, WebSocketException
 from cara.facades import Log
-from cara.http.request.Request import _is_trusted_proxy
 from cara.middleware.Middleware import Middleware
 from cara.rates import Limit, attempt_rate_limit
+from cara.security import scope_client_ip
 from cara.support import mask_ip
 from cara.websocket import Socket
 
@@ -176,40 +175,10 @@ class Throttle(Middleware):
 
     @staticmethod
     def _client_ip(socket: Socket) -> str:
-        """Resolve client IP with the same trusted-proxy gate the
-        HTTP request uses.
-
-        ASGI scope's ``client`` is a ``(host, port)`` tuple — the
-        immediate peer. If that peer is in the configured trusted-
-        proxy CIDR (``TRUSTED_PROXIES`` env / ``app.TRUSTED_PROXIES``
-        config), walk left through ``X-Forwarded-For`` to the first
-        non-trusted hop. Otherwise pin to the peer IP — an attacker
-        who can set the header but isn't behind a trusted proxy must
-        not control their own bucket key.
-        """
-        scope: dict[str, Any] = socket.scope or {}
-        client = scope.get("client") or (None, None)
-        peer_ip = client[0] if client and client[0] else ""
-
-        if peer_ip and _is_trusted_proxy(peer_ip):
-            # EVERY ``X-Forwarded-For`` line, in order, as the one list RFC 9110
-            # §5.3 says repeated lines are. A proxy that adds its own line
-            # (HAProxy ``option forwardfor``) leaves the client's line FIRST;
-            # reading only that one let the client name its own bucket and
-            # never run out of handshakes.
-            fwd_header = ",".join(
-                v.decode("latin-1", errors="replace")
-                for k, v in scope.get("headers", [])
-                if k == b"x-forwarded-for"
-            )
-            if fwd_header:
-                # Right-to-left walk picks the closest non-trusted hop.
-                for candidate in (h.strip() for h in reversed(fwd_header.split(","))):
-                    if not candidate:
-                        continue
-                    if not _is_trusted_proxy(candidate):
-                        return candidate
-        return peer_ip or "unknown"
+        """The client address through the trusted-proxy walk
+        (:func:`cara.security.scope_client_ip`, which the connection log
+        reads too), or ``"unknown"`` when the scope names no peer."""
+        return scope_client_ip(socket.scope or {}) or "unknown"
 
     @staticmethod
     def _path(scope_or_socket: Socket) -> str:

@@ -105,3 +105,36 @@ def test_plugin_package_jobs_are_scanned_too(tmp_path):
     manifest = replace(manifest, roots=replace(manifest.roots, packages=packages))
     findings = JobIdempotency.scan(manifest)
     assert any("PluginJob" in f.message for f in findings)
+
+
+def test_a_declared_namesake_does_not_satisfy_an_undeclared_job(tmp_path):
+    """Two job classes that only share a NAME are two classes. The chain walk
+    asked the name, so one declaring ``SyncJob`` made every ``SyncJob`` pass."""
+    manifest = make_manifest(tmp_path)
+    write(
+        tmp_path / "app" / "jobs" / "ebay" / "SyncJob.py",
+        "class SyncJob(BaseJob):\n    idempotency_params = ('listing_id',)\n",
+    )
+    write(
+        tmp_path / "app" / "jobs" / "amazon" / "SyncJob.py",
+        "class SyncJob(BaseJob):\n    pass\n",
+    )
+
+    findings = JobIdempotency.scan(manifest)
+
+    assert len(findings) == 1
+    assert findings[0].path == "app/jobs/amazon/SyncJob.py"
+    assert "SyncJob" in findings[0].message
+
+
+def test_a_namesake_that_is_no_job_is_not_judged(tmp_path):
+    manifest = make_manifest(tmp_path)
+    write(
+        tmp_path / "app" / "jobs" / "ebay" / "SyncJob.py",
+        "class SyncJob(BaseJob):\n    idempotency_params = ('listing_id',)\n",
+    )
+    write(
+        tmp_path / "app" / "jobs" / "helpers" / "SyncJob.py", "class SyncJob:\n    pass\n"
+    )
+
+    assert JobIdempotency.scan(manifest) == []

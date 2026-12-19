@@ -1,8 +1,8 @@
 """
 RequiredIf Validation Rule.
 
-Field becomes required when another field equals a given value.
-Usage: ``required_if:other_field,value`` (e.g. ``required_if:type,paid``).
+Field becomes required when another field equals any of the given values.
+Usage: ``required_if:other_field,value[,value…]`` (e.g. ``required_if:type,paid``).
 """
 
 from __future__ import annotations
@@ -21,9 +21,11 @@ class RequiredIfRule(BaseRule):
         parts = [p.strip() for p in raw.split(",")]
         if len(parts) < 2:
             return True
-        other_field, expected = parts[0], parts[1]
-        data = params.get("_data", {})
-        if not _values_match(data.get(other_field), expected):
+        # ``required_if:status,a,b`` means "when status is any of a, b"
+        # (Laravel's grammar); only ``parts[1]`` used to count.
+        other_field, expected = parts[0], parts[1:]
+        actual = self.referenced(params, "required_if", other_field)
+        if not any(_values_match(actual, candidate) for candidate in expected):
             return True
         # required-if: field must be present and not empty
         if value is None:
@@ -35,12 +37,17 @@ class RequiredIfRule(BaseRule):
         raw = params.get("required_if", "")
         parts = [p.strip() for p in raw.split(",")]
         other = parts[0] if parts else ""
-        expected = parts[1] if len(parts) > 1 else ""
+        expected = _quoted_values(parts[1:])
         if expected:
-            return f"The {attr.lower()} field is required when {other} is '{expected}'."
+            return f"The {attr.lower()} field is required when {other} is {expected}."
         return (
             f"The {attr.lower()} field is required when {other} equals the given value."
         )
+
+
+def _quoted_values(values: list[str]) -> str:
+    """``['a', 'b']`` → ``"'a' or 'b'"``; empty when no value is given."""
+    return " or ".join(f"'{value}'" for value in values if value)
 
 
 def _values_match(actual: Any, expected: str) -> bool:

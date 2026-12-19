@@ -25,6 +25,8 @@ Four modules, in dependency order:
   the server spells both sides.
 * ``LivePartitions`` / ``PartitionDrift`` — partitions hidden behind their
   parent, and the parent's storage compared with ``__partition__``.
+* ``ColumnOperations`` — one column's ADD or ALTER, derived from its declared
+  and live shapes, or refused by name.
 * ``Planner`` — the difference between the two, as ordered operations.
 * ``Scratch`` — a disposable database beside a real one, for proving both
   the acceptance invariant and a plan before it runs.
@@ -59,10 +61,12 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "STATUS_FAILED": (".Operation", "STATUS_FAILED"),
     "SCHEMA_CHANGE_LOCK": (".Operation", "SCHEMA_CHANGE_LOCK"),
     "STATUS_REVERSED": (".Operation", "STATUS_REVERSED"),
+    "add_column": (".ColumnOperations", "add_column"),
     "admin_connection": (".Scratch", "admin_connection"),
     "admin_rows": (".Scratch", "admin_rows"),
     "admin_sql": (".Scratch", "admin_sql"),
     "advisory_lock": (".Scratch", "advisory_lock"),
+    "alter_column": (".ColumnOperations", "alter_column"),
     "migrations_fingerprint": (".Scratch", "migrations_fingerprint"),
     "as_dict": (".Operation", "as_dict"),
     "clone_structure": (".Scratch", "clone_structure"),
@@ -73,6 +77,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "declared_routines": (".NamedDdlBodies", "declared_routines"),
     "disabled_triggers": (".NamedDdlBodies", "disabled_triggers"),
     "is_partitioned": (".PartitionDrift", "is_partitioned"),
+    "has_nothing_to_undo": (".Operation", "has_nothing_to_undo"),
     "is_validation": (".Operation", "is_validation"),
     "partition_drift": (".PartitionDrift", "partition_drift"),
     "partition_refusals": (".PartitionDrift", "partition_refusals"),
@@ -164,10 +169,12 @@ __all__ = [
     "STATUS_APPLIED",
     "STATUS_FAILED",
     "STATUS_REVERSED",
+    "add_column",
     "admin_connection",
     "admin_rows",
     "admin_sql",
     "advisory_lock",
+    "alter_column",
     "as_dict",
     "batched_backfill",
     "changed_checks",
@@ -195,6 +202,7 @@ __all__ = [
     "drop",
     "fills_nullable",
     "from_dict",
+    "has_nothing_to_undo",
     "index_parts",
     "index_shape",
     "introspect",

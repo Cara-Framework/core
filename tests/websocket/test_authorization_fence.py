@@ -81,7 +81,49 @@ def test_an_error_while_asking_fails_closed() -> None:
 
     asyncio.run(fence.hold())
 
+    # No unanswered code given: the check's own code, as for a "no".
     assert socket.closed == [(4006, "Session revoked")]
+
+
+def test_an_unanswered_check_closes_with_the_unanswered_code() -> None:
+    """A check that raises is "no answer", not "access revoked": the client
+    must be able to tell them apart, or it treats a DB timeout as a
+    revocation and stops reconnecting."""
+    socket = _Socket()
+    later = AsyncMock(return_value=True)
+    fence = AuthorizationFence(
+        socket,
+        [
+            FenceCheck(
+                "membership", _answers(RuntimeError("db down")), 4007, "Access revoked"
+            ),
+            FenceCheck("other", later, 4007, "Access revoked"),
+        ],
+        interval_seconds=0,
+        unanswered_close_code=1011,
+        unanswered_reason="Internal error",
+    )
+
+    asyncio.run(fence.hold())
+
+    # Still fail closed, and nothing after the unanswered check is asked.
+    assert socket.closed == [(1011, "Internal error")]
+    later.assert_not_awaited()
+
+
+def test_a_real_no_keeps_its_own_code_beside_an_unanswered_code() -> None:
+    socket = _Socket()
+    fence = AuthorizationFence(
+        socket,
+        [FenceCheck("membership", _answers(True, False), 4007, "Access revoked")],
+        interval_seconds=0,
+        unanswered_close_code=1011,
+        unanswered_reason="Internal error",
+    )
+
+    asyncio.run(fence.hold())
+
+    assert socket.closed == [(4007, "Access revoked")]
 
 
 def test_a_socket_that_closed_on_its_own_is_never_asked_or_closed_again() -> None:

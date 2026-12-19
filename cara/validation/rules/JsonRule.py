@@ -13,10 +13,12 @@ class JsonRule(BaseRule):
     def validate(self, field: str, value: Any, params: dict[str, Any]) -> bool:
         if not isinstance(value, str):
             return False
+        # RecursionError: deep nesting (``[`` * 200_000) is malformed client
+        # input, as ``MakesBodyParsing.json`` already classifies it.
         try:
             json.loads(value)
             return True
-        except ValueError, TypeError:
+        except ValueError, TypeError, RecursionError:
             return False
 
     def default_message(self, field: str, params: dict[str, Any]) -> str:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from typing import Any
 
 from cara.eloquent.expressions import F, Greatest, Least, Operation, QueryExpression
 from cara.exceptions import InvalidArgumentException
@@ -34,3 +35,16 @@ def _comparison_expression(column, operator, value, *, keyword=None) -> QueryExp
             "use where_null/where_not_null"
         )
     return QueryExpression(column, operator, value, "value", keyword=keyword)
+
+
+def _record_key(record: Any, column: str) -> Any:
+    """A column's value on a result row, read by the unqualified name.
+
+    A row exposes ``id``, never ``item.id``: reading the qualified name
+    answered ``None`` (keyset walks stopped after one chunk, ``value()`` and
+    ``pluck()`` answered None).
+    """
+    name = column.rsplit(".", 1)[-1]
+    if isinstance(record, dict):
+        return record.get(name)
+    return getattr(record, name, None)

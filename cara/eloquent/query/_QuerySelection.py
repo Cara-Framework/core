@@ -127,6 +127,34 @@ def _qb_make_lock(
     return self
 
 
+def _empty_query_state() -> dict:
+    """The query a builder holds, as an empty builder holds it.
+
+    One list for ``reset()`` (restores these values) and ``clone()`` (copies
+    these fields): a field added to one and not the other was either leaked
+    across reuses or lost by every clone, as the row lock, its modifiers and
+    the unions were by ``clone()``. Fresh containers on every call.
+    """
+    return {
+        "_updates": (),
+        "_wheres": (),
+        "_order_by": (),
+        "_group_by": (),
+        "_joins": (),
+        "_having": (),
+        "_aggregates": (),
+        "_limit": False,
+        "_offset": False,
+        "_distinct": False,
+        "_columns": (),
+        "_creates": {},
+        "_unions": [],
+        "lock": False,
+        "_lock_modifier": {"skip_locked": False, "nowait": False, "of": []},
+        "_returning": (),
+    }
+
+
 def _qb_reset(self) -> Self:
     """Resets the query builder instance so you can make multiple calls with the same builder
     instance.
@@ -148,33 +176,11 @@ def _qb_reset(self) -> Self:
     constructed one (minus table/model/connection bindings)."""
 
     self.set_action("select")
-
-    self._updates = ()
-
-    self._wheres = ()
-    self._order_by = ()
-    self._group_by = ()
-    self._joins = ()
-    self._having = ()
-    self._aggregates = ()
-
-    self._limit = False
-    self._offset = False
-    self._distinct = False
-    self._columns = ()
-
-    # Same contract, second pass (2026-07 framework audit): these
-    # four also leaked across reuses — a lock_for_update().first()
-    # left every later query compiling FOR UPDATE, a union() query
-    # re-appended its stale UNION, and _creates poisoned the next
-    # SELECT's column list.
-    self._creates = {}
-    self._unions = []
-    self.lock = False
-    self._lock_modifier = {"skip_locked": False, "nowait": False, "of": []}
-    # A leaked read-back would put RETURNING on the next UPDATE this
-    # builder runs, and its affected-row count would become a row list.
-    self._returning = ()
+    # Every field of the query, the 2026-07 pass's included (a leaked lock
+    # compiled FOR UPDATE into the next query, a leaked union re-appended
+    # its UNION, a leaked read-back put RETURNING on the next UPDATE).
+    for name, value in _empty_query_state().items():
+        setattr(self, name, value)
 
     return self
 

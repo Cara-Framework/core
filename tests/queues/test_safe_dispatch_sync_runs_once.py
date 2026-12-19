@@ -21,17 +21,12 @@ helpers = importlib.import_module("cara.queues.helpers")
 
 def test_a_failing_sync_job_runs_once_and_its_error_propagates(monkeypatch) -> None:
     calls: list[dict] = []
-    slept: list[float] = []
 
     async def dispatch(_job, **kwargs):
         calls.append(kwargs)
         raise ValueError("bad row")
 
-    async def sleep(seconds):
-        slept.append(seconds)
-
     monkeypatch.setattr(helpers, "Bus", SimpleNamespace(dispatch=dispatch))
-    monkeypatch.setattr(helpers, "asyncio", SimpleNamespace(sleep=sleep))
 
     async def scenario() -> None:
         with ExecutionContext.sync():
@@ -41,4 +36,3 @@ def test_a_failing_sync_job_runs_once_and_its_error_propagates(monkeypatch) -> N
         asyncio.run(scenario())
 
     assert calls == [{"routing_key": "orders.high"}]
-    assert slept == []

@@ -40,7 +40,7 @@ from cara.schema import (
     SCHEMA_CHANGE_LOCK,
     STATUS_APPLIED,
     STATUS_REVERSED,
-    is_validation,
+    has_nothing_to_undo,
     reverse_preflight,
 )
 
@@ -129,12 +129,18 @@ class SchemaRollbackCommand(CommandBase):
         # A VALIDATE has nothing to undo: the ADD it proves carries the
         # reverse that removes the constraint. Read as "irreversible", it made
         # every plan that adds a CHECK or a FOREIGN KEY un-rollbackable without
-        # --force, which also waves through the reverses that lose data.
-        rows = [
+        # --force, which also waves through the reverses that lose data. An
+        # in-place REINDEX of an INVALID index is the same. They are still
+        # part of the plan: left ``applied``, a plan holding one (a standalone
+        # VALIDATE of a constraint an earlier apply left NOT VALID) stayed the
+        # latest applied plan, and every later bare rollback "reversed 0"
+        # operations of it and never reached the plan before.
+        settled = [
             row
             for row in rows
-            if not is_validation(row.get("kind"), row["operation_key"])
+            if has_nothing_to_undo(row.get("kind"), row["operation_key"])
         ]
+        rows = [row for row in rows if row not in settled]
         blocked = [
             row for row in rows if row["reverse_sql"] is None or not row["restores_data"]
         ]
@@ -190,6 +196,11 @@ class SchemaRollbackCommand(CommandBase):
         if self.option("dry_run"):
             self.success(f"Would reverse {len(rows)} operation(s).")
             return 0
+
+        # Only once every real reverse has succeeded: a failure above leaves
+        # the plan applied, and these with it.
+        for row in settled:
+            self._mark_reversed(plan_id, row["operation_key"])
 
         self.success(f"Reversed {reversed_count} operation(s) of plan {plan_id}.")
         return 0

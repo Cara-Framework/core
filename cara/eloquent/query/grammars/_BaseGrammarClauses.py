@@ -30,7 +30,9 @@ def _grammar_process_aggregates(self):
             aggregate_string.format(
                 aggregate_function=aggregate_function,
                 column="*" if column == "*" else self._table_column_string(column),
-                alias=self.process_alias(aggregates.alias or column),
+                # Without an alias the result column is named for the
+                # column itself: ``SUM(orders.total)`` answers as ``total``.
+                alias=self.process_alias(aggregates.alias or column.split(".")[-1]),
             )
             + ", "
         )
@@ -127,15 +129,22 @@ def _grammar_process_group_by(self):
 
 def _grammar_process_alias(self, column):
     """
-    Compiles an alias for a column.
+    Compiles an alias for a column: one quoted, escaped identifier.
+
+    The alias used to be spliced in as given, so ``aggregate("SUM",
+    "orders.total")`` compiled to ``AS orders.total`` (a syntax error) and an
+    alias holding a quote or a space broke the statement. A quoted alias keeps
+    its case.
 
     Arguments:
         column {string} -- The name of the column.
 
     Returns:
-        self
+        str
     """
-    return column
+    return self.column_string().format(
+        column=self.escape_identifier(column), separator=""
+    )
 
 
 def _grammar_process_table(self, table):
@@ -208,7 +217,10 @@ def _grammar_process_offset(self):
     if self._offset is False or self._offset is None or self._offset == 0:
         return ""
 
-    return self.offset_string().format(offset=self._offset, limit=self._limit or 1)
+    # ``limit`` is passed unchanged: ``limit(0)`` stays ``LIMIT 0``. The old
+    # ``or 1`` turned it into one row on a dialect whose offset string
+    # carries the limit (SQLite).
+    return self.offset_string().format(offset=self._offset, limit=self._limit)
 
 
 def _grammar_process_returning(self):
@@ -311,6 +323,17 @@ def _grammar_process_having(self, qmark=False):
     return sql
 
 
+def _where_constrains(where) -> bool:
+    """True unless ``where`` is a group in which nothing constrains.
+
+    Recursive, so a group holding only empty groups is empty too: checking
+    one level left the outer group to compile to ``()``.
+    """
+    if not isinstance(where.value, SubGroupExpression):
+        return True
+    return any(_where_constrains(inner) for inner in where.value.builder._wheres)
+
+
 def _grammar_process_wheres(self, qmark=False, strip_first_where=False):
     """
     Compiles the where expression.
@@ -330,10 +353,11 @@ def _grammar_process_wheres(self, qmark=False, strip_first_where=False):
         equality = where.equality
         value = where.value
         value_type = where.value_type
-        if isinstance(value, SubGroupExpression) and not value.builder._wheres:
+        if not _where_constrains(where):
             # A group that constrains nothing is no predicate. It compiled to
             # ``WHERE () AND ...`` — a syntax error — whenever a conditional
-            # callback (``where(lambda q: q.when(flag, ...))``) added nothing.
+            # callback (``where(lambda q: q.when(flag, ...))``) added nothing,
+            # at any depth.
             continue
         """
         Need to get a specific keyword here. This keyword either needs to be something like

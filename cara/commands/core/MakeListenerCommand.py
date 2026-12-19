@@ -50,10 +50,10 @@ class MakeListenerCommand(CommandBase):
             listener_info = self._prepare_listener_info(name, event)
         except InvalidArgumentException as e:
             self.error(f"❌ {e}")
-            return
+            return 1
 
         if self._check_existing_file(listener_info):
-            return
+            return 1
 
         if self.option("dry"):
             self._show_dry_run(listener_info)
@@ -63,6 +63,7 @@ class MakeListenerCommand(CommandBase):
             self._generate_listener(listener_info)
         except Exception as e:
             self.error(f"❌ Failed to generate listener: {e}")
+            return 1
 
     def _prepare_listener_info(self, name: str, event: str | None = None) -> dict:
         """Prepare listener information."""

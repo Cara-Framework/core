@@ -13,12 +13,14 @@ from cara.exceptions import (
     QueryException,
 )
 
+from ..Isolation import Isolation
 from ..query.grammars import PostgresGrammar
 from ..query.processors import PostgresPostProcessor
 from ..schema.platforms import PostgresPlatform
 from .BaseConnection import BaseConnection
 from .PostgresNotificationListener import PostgresNotificationListener
 from .PostgresPool import PostgresPool
+from .PostgresReadSnapshot import begin_at
 from .PostgresScopedReads import PostgresScopedReads, scope_snapshot
 
 _SAVEPOINT_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
@@ -479,19 +481,33 @@ class PostgresConnection(PostgresScopedReads, BaseConnection):
                 self.transaction_level -= 1
                 self._snapshot_transaction = False
 
-    def begin(self) -> Self:
-        """Postgres Transaction with savepoint support for nesting."""
+    def begin(self, isolation: Isolation | None = None) -> Self:
+        """Postgres Transaction with savepoint support for nesting.
+
+        ``isolation`` is the outermost transaction's level, set before its
+        first statement (``begin_at``); a savepoint reads as its transaction
+        reads, so the resolver never asks one for a level. None: the plain
+        BEGIN psycopg2 sends with the first statement."""
         if self.transaction_level > 0:
             # Nested transaction — use savepoint
             self.savepoint(f"sp_{self.transaction_level}")
             return self
         snapshot = scope_snapshot()
         if snapshot is not None:
-            return self._begin_in_snapshot(snapshot)
+            return self._begin_in_snapshot(snapshot, isolation)
         # The outer BEGIN may be a builder connection's first use.
         if not self._connection or self._connection.closed:
             self.make_connection()
-        self._connection.autocommit = False
+        if isolation is None:
+            self._connection.autocommit = False
+        else:
+            try:
+                begin_at(self._connection, isolation)
+            except BaseException:
+                # Not pinned yet: its pool permit goes back with it.
+                with contextlib.suppress(Exception):
+                    self.close_connection()
+                raise
         self.transaction_level += 1
         return self
 

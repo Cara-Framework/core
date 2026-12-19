@@ -28,12 +28,17 @@ DOMAIN_OWNERSHIP_KEY = "domain_ownership"
 
 
 def _repository_symbols(manifest: Manifest) -> dict[str, frozenset[str]]:
-    """Map public repository symbols to the domain directories that own them."""
+    """Map public repository symbols — domain packages, module stems and
+    public classes/functions — to the domain directories that own them."""
     owners: dict[str, set[str]] = defaultdict(set)
     root = manifest.roots.app / "repositories"
     if not root.is_dir():
         return {}
     for domain_dir in sorted(path for path in root.iterdir() if path.is_dir()):
+        # The domain package itself is a name ``app.repositories`` binds:
+        # ``from app.repositories import billing`` reaches billing's whole
+        # repository set exactly like naming one of its classes.
+        owners[domain_dir.name].add(domain_dir.name)
         for path in python_files(domain_dir):
             if path.name == "__init__.py":
                 continue

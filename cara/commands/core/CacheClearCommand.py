@@ -51,7 +51,7 @@ class CacheClearCommand(CommandBase):
             and not self._confirm_production()
         ):
             self.info("❌ Cache clear aborted by user.")
-            return
+            return 1
 
         # Parse tags if provided
         tag_list = []
@@ -78,17 +78,11 @@ class CacheClearCommand(CommandBase):
             self.info("⚡ Clearing cache...")
 
             if tag_list:
-                # Clear specific tags if supported
-                if hasattr(cache, "flush_tags"):
-                    cache.flush_tags(tag_list)
-                    self.info(f"✅ Cache cleared for tags: {', '.join(tag_list)}")
-                else:
-                    self.warning(
-                        "⚠️  Tag-specific clearing not supported by this cache driver"
-                    )
-                    self.info("   Clearing entire cache instead...")
-                    cache.flush()
-                    self.info("✅ Entire cache cleared successfully!")
+                # Only the entries carrying these tags: ``--tags`` never
+                # widens to a full flush (that dropped every lock, claim and
+                # rate-limit key under the prefix).
+                cache.tags(*tag_list).flush()
+                self.info(f"✅ Cache cleared for tags: {', '.join(tag_list)}")
             else:
                 # Clear all cache
                 cache.flush()

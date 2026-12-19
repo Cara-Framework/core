@@ -20,6 +20,9 @@ import contextlib
 from functools import partial
 from typing import Any, Self
 
+from cara.exceptions import InvalidArgumentException
+
+from ..Isolation import Isolation
 from ..ReadScope import current_read_scope, read_only_statement
 from .PostgresReadSnapshot import begin_in_snapshot, build_relations, open_session
 
@@ -51,12 +54,24 @@ class PostgresScopedReads:
         self._read_session = None
         snapshot.returned(connection)
 
-    def _begin_in_snapshot(self, snapshot: Any) -> Self:
+    def _begin_in_snapshot(
+        self, snapshot: Any, isolation: Isolation | None = None
+    ) -> Self:
         """A transaction inside ``read_snapshot()``: its own pooled
         connection (the leased sessions stay the plain reads'), opened
         read-only in the block's snapshot — nesting and savepoints as ever.
         A relation the scope builds once is read inline here: the built rows
-        are a session's own."""
+        are a session's own.
+
+        The block's snapshot is read at REPEATABLE READ, so that level is
+        met; another one is refused before anything opens (PostgreSQL will
+        not import it into a SERIALIZABLE transaction, and a READ COMMITTED
+        one would not read the block's moment)."""
+        if isolation not in (None, Isolation.REPEATABLE_READ):
+            raise InvalidArgumentException(
+                "A transaction inside read_snapshot() reads the block's snapshot "
+                f"at repeatable read; it cannot be opened at {isolation}."
+            )
         exported = snapshot.snapshot_id(partial(open_session, self))
         if self._read_session is not None:
             self._return_read_session()

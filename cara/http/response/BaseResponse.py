@@ -111,7 +111,18 @@ class BaseResponse:
         paths, internal class names. The framework's
         ``DefaultExceptionHandler`` already applies this redaction for
         normal exceptions; this branch had been omitted.
+
+        The original error is logged here, once, with its traceback: the
+        send runs after the pipeline and its error logging, so this is the
+        only place that sees it. Without this line the client got a 500
+        (or a cut body) and nothing named the cause.
         """
+        logging.getLogger("cara.http.response").error(
+            "Sending the response failed (%s: %s)",
+            type(error).__name__,
+            error,
+            exc_info=error,
+        )
         if self._sent:
             return
 

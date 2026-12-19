@@ -7,6 +7,7 @@ from typing import Self
 
 from cara.exceptions import QueryException
 
+from ..Isolation import Isolation
 from ..query.grammars import SQLiteGrammar
 from ..query.processors import SQLitePostProcessor
 from ..schema.platforms import SQLitePlatform
@@ -118,8 +119,12 @@ class SQLiteConnection(BaseConnection):
             self.transaction_level -= 1
         return self
 
-    def begin(self) -> Self:
-        """Begin an outer transaction or a real nested savepoint."""
+    def begin(self, isolation: Isolation | None = None) -> Self:
+        """Begin an outer transaction or a real nested savepoint.
+
+        SQLite transactions are serializable: every ``Isolation`` is met by
+        the plain BEGIN, so ``isolation`` changes no statement (the resolver
+        has already refused anything that is not an ``Isolation``)."""
         if self.transaction_level > 0:
             self._connection.execute(f"SAVEPOINT sp_{self.transaction_level}")
         else:

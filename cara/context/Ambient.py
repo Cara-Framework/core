@@ -76,7 +76,7 @@ class Ambient:
         worker has not imported the module that reads it yet, or the value
         is dropped at restore.
         """
-        from cara.context import (
+        from cara.context.Actor import (
             Actor,  # noqa: F401  # local: cycle with cara.context.Actor
         )
 

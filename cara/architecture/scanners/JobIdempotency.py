@@ -159,12 +159,24 @@ class JobIdempotency:
         for files, root_class in _scan_groups(manifest):
             classes = _collect(manifest, files)
             for name, infos in classes.items():
-                if name == root_class or not _rides_base(name, root_class, classes):
+                if name == root_class:
                     continue
                 for info in infos:
+                    # Each class is judged on ITS OWN body and ITS OWN bases. A
+                    # same-named class elsewhere in the group is a different
+                    # class: asking the name answered "declares" for an
+                    # undeclared twin whenever any namesake declared.
+                    if not any(
+                        _rides_base(base, root_class, classes) for base in info.bases
+                    ):
+                        continue
                     key = f"{info.rel}::{name}"
                     known.add(key)
-                    ok = info.declares or info.tagged or _chain_declares(name, classes)
+                    ok = (
+                        info.declares
+                        or info.tagged
+                        or any(_chain_declares(base, classes) for base in info.bases)
+                    )
                     if ok:
                         satisfied.add(key)
                         continue

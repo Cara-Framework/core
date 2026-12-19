@@ -198,15 +198,32 @@ class CompressResponses(Middleware):
             raw = None
         if not raw or not isinstance(raw, str):
             return False
-        # Token match — ``Accept-Encoding`` values can include weights
-        # (``gzip;q=0``). Refuse to compress when the client explicitly
-        # weights gzip at zero.
-        for token in raw.split(","):
-            tok = token.strip().lower()
-            if not tok.startswith("gzip"):
+        # RFC 9110 §12.5.3: ``coding *( OWS ";" OWS param )``, the coding
+        # compared whole (``gzipfoo`` is another coding; ``x-gzip`` is gzip)
+        # and its weight read as a number, so ``gzip; q=0`` and
+        # ``gzip;q=0.000`` refuse gzip like ``gzip;q=0`` does. A weight that
+        # is not a valid qvalue refuses too: the identity body is always safe.
+        weight = 0.0
+        for element in raw.split(","):
+            coding, *params = (part.strip() for part in element.split(";"))
+            if coding.lower() not in ("gzip", "x-gzip"):
                 continue
-            return not (";q=0" in tok and ";q=0." not in tok)
-        return False
+            weight = max(weight, CompressResponses._qvalue(params))
+        return weight > 0
+
+    @staticmethod
+    def _qvalue(params: list[str]) -> float:
+        """The ``q`` weight of one Accept-Encoding element; 1 when absent."""
+        for param in params:
+            name, _, value = param.partition("=")
+            if name.strip().lower() != "q":
+                continue
+            try:
+                q = float(value.strip())
+            except ValueError:
+                return 0.0
+            return q if 0.0 <= q <= 1.0 else 0.0
+        return 1.0
 
     @staticmethod
     def _already_encoded(response: Any) -> bool:

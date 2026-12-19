@@ -83,6 +83,44 @@ class ConflictException(Exception):
 
         assert _app_only(tmp_path).statuses() == {"conflict": 409}
 
+    def test_a_body_built_inside_a_class_inherits_its_base_status(self, tmp_path: Path):
+        # ChannelMerged(EntityNotFound) states no status_code of its own; its
+        # ``channel_merged`` body answers the 404 it inherits.
+        _module(
+            tmp_path,
+            "base.py",
+            """
+class EntityNotFound(Exception):
+    status_code = 404
+""",
+        )
+        _module(
+            tmp_path,
+            "merged.py",
+            """
+from .base import EntityNotFound
+
+
+class ChannelMerged(EntityNotFound):
+    def to_dict(self):
+        return {"error": self.message, "type": "channel_merged"}
+
+
+class Gone(ChannelMerged):
+    status_code = 410
+    error_type = "gone"
+""",
+        )
+
+        extractor = _app_only(tmp_path)
+
+        assert extractor.statuses() == {"channel_merged": 404, "gone": 410}
+        assert extractor.exception_statuses() == {
+            "ChannelMerged": 404,
+            "EntityNotFound": 404,
+            "Gone": 410,
+        }
+
 
 class TestInlineEmissions:
     def test_an_inline_error_response_carries_its_status(self, tmp_path: Path):

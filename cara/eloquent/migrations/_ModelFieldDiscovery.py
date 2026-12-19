@@ -8,6 +8,9 @@ import logging
 from cara.eloquent.schema.Schema import FIELD_TYPE_PARAMETERS as _FIELD_TYPE_PARAMETERS
 from cara.facades import Log
 
+from ._SeparateForeignKeyDiscovery import _foreign_key_refused
+from .ModelDeclarationRefused import ModelDeclarationRefused
+
 _logger = logging.getLogger("cara.migrations.discoverer")
 _UNRESOLVED = object()
 
@@ -79,7 +82,7 @@ def _model_discovery_parse_lambda_fields(self, lambda_node: ast.Lambda, model_in
                     foreign_key_def = self._extract_separate_foreign_key_definition(
                         field_call
                     )
-                    if foreign_key_def and foreign_key_def.get("composite"):
+                    if foreign_key_def["composite"]:
                         # Composite FK: no single ``fields`` entry to attach
                         # to (the local side is a list), so collect it as a
                         # top-level entry — the same pattern as
@@ -103,13 +106,18 @@ def _model_discovery_parse_lambda_fields(self, lambda_node: ast.Lambda, model_in
                         }
                         if entry not in model_info["composite_foreign_keys"]:
                             model_info["composite_foreign_keys"].append(entry)
-                    elif foreign_key_def:
+                    else:
                         field_name = foreign_key_def["field"]
-                        # Add foreign key info to existing field
-                        if field_name in model_info["fields"]:
-                            model_info["fields"][field_name]["foreign_key"] = (
-                                foreign_key_def
+                        # The key rides on its column's entry; a key on a
+                        # column the model has not declared (yet) has none to
+                        # ride on and would vanish from the migration.
+                        if field_name not in model_info["fields"]:
+                            raise _foreign_key_refused(
+                                self,
+                                field_call,
+                                f"column {field_name!r} is not declared before it",
                             )
+                        model_info["fields"][field_name]["foreign_key"] = foreign_key_def
                 else:
                     # Always try to extract field definition first
                     field_def = self._extract_field_definition_new_syntax(field_call)
@@ -136,11 +144,11 @@ def _model_discovery_parse_lambda_fields(self, lambda_node: ast.Lambda, model_in
 
 
 def _model_discovery_resolve_self_constant(self, node: ast.AST):
-    """Resolve ``self.CONSTANT`` or ``ModelName.CONSTANT`` to a literal."""
+    """Resolve ``self.CONSTANT``, ``cls.CONSTANT`` or ``ModelName.CONSTANT``."""
     if (
         isinstance(node, ast.Attribute)
         and isinstance(node.value, ast.Name)
-        and node.value.id in {"self", getattr(self, "_class_name", None)}
+        and node.value.id in {"self", "cls", getattr(self, "_class_name", None)}
     ):
         return getattr(self, "_class_constants", {}).get(node.attr, _UNRESOLVED)
     return _UNRESOLVED
@@ -589,18 +597,25 @@ def _model_discovery_extract_check_call(self, call_node: ast.Call):
         and call_node.func.value.id == "field"
     ):
         return None
+    model = getattr(self, "_class_name", None)
     if not call_node.args:
-        raise RuntimeError("field.check() requires a literal SQL expression")
+        raise ModelDeclarationRefused(
+            model, "field.check() requires a literal SQL expression"
+        )
     expression = self._literal_argument(call_node.args[0])
     if not isinstance(expression, str) or not expression.strip():
-        raise RuntimeError("field.check() expression must be a non-empty literal string")
+        raise ModelDeclarationRefused(
+            model, "field.check() expression must be a non-empty literal string"
+        )
     name = None
     for keyword in call_node.keywords:
         if keyword.arg != "name":
             continue
         name = self._literal_argument(keyword.value)
         if not isinstance(name, str) or not name.strip():
-            raise RuntimeError("field.check() name must be a non-empty literal string")
+            raise ModelDeclarationRefused(
+                model, "field.check() name must be a non-empty literal string"
+            )
     return {"expression": expression, "name": name}
 
 
@@ -643,22 +658,22 @@ def _model_discovery_is_separate_foreign_key_call(self, call_node: ast.Call) -> 
     return False
 
 
-def _model_discovery_foreign_key_arg(arg: ast.expr):
-    """Resolve a ``foreign(...)`` / ``references(...)`` argument.
+def _model_discovery_foreign_key_arg(self, arg: ast.expr):
+    """Resolve a ``foreign(...)`` / ``references(...)`` / ``on_delete(columns=)``
+    column argument.
 
     Returns a ``str`` for the scalar form (``foreign("a")``), a list of
     ``str`` for the composite form (``foreign(["a", "b"])``), or ``None``
-    when the argument is neither a string constant nor a list of string
-    constants. Mirrors how ``_extract_composite_call`` reads list args so
-    the composite FK declaration matches the composite unique/index form.
+    when the argument — or ANY element of the list — does not resolve. Each
+    name goes through ``_column_name_literal``, the resolver the column and
+    index paths use, so ``foreign(self.ORIGIN_CHANNEL_ID_COLUMN)`` names the
+    same column its ``field.unsigned_big_integer(...)`` declared. A list is
+    never shortened: dropping one element would leave a key on fewer columns
+    than the model declares. The caller refuses ``None``.
     """
-    if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
-        return arg.value
     if isinstance(arg, ast.List):
-        cols = [
-            elt.value
-            for elt in arg.elts
-            if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
-        ]
-        return cols if cols else None
-    return None
+        cols = [self._column_name_literal(elt) for elt in arg.elts]
+        if not cols or any(col is None for col in cols):
+            return None
+        return cols
+    return self._column_name_literal(arg)

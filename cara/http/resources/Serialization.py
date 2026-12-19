@@ -45,12 +45,18 @@ def opt_float(value: Any) -> float | None:
 
 
 def opt_int(value: Any) -> int | None:
-    """Coerce to int, preserving None."""
+    """Coerce to int, preserving None. A non-finite number is unknown.
+
+    The twin of :func:`opt_float`: ``int`` raises ``ValueError`` for
+    ``nan`` and ``OverflowError`` for ``±inf`` (a float, or the
+    ``Decimal('Infinity')`` a PostgreSQL ``numeric`` column stores), and
+    only the first was caught, so one infinite value 500ed the payload.
+    """
     if value is None:
         return None
     try:
         return int(value)
-    except TypeError, ValueError:
+    except TypeError, ValueError, OverflowError:
         return None
 
 

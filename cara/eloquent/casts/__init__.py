@@ -23,6 +23,7 @@ from .FloatCast import FloatCast
 from .HashCast import HashCast
 from .IntCast import IntCast
 from .JsonCast import JsonCast
+from .JsonStringValue import JsonStringValue
 from .PhoneCast import PhoneCast
 from .SlugCast import SlugCast
 from .TimeCast import TimeCast
@@ -164,6 +165,7 @@ __all__ = [
     "HashCast",
     "IntCast",
     "JsonCast",
+    "JsonStringValue",
     "PhoneCast",
     "SlugCast",
     "TimeCast",

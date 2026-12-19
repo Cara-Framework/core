@@ -99,11 +99,19 @@ def _forbidden_import(module: str) -> bool:
 
 
 def _call_name(node: ast.AST) -> str:
+    """The dotted spelling of a callee or argument.
+
+    A Call receiver renders as ``<callee>()`` so ``app().make(...)`` keeps its
+    ``.make`` suffix: rendered as nothing, the receiver vanished and the call
+    read as a bare ``make`` that neither rule below recognised.
+    """
     if isinstance(node, ast.Name):
         return node.id
     if isinstance(node, ast.Attribute):
         prefix = _call_name(node.value)
         return f"{prefix}.{node.attr}" if prefix else node.attr
+    if isinstance(node, ast.Call):
+        return f"{_call_name(node.func)}()"
     return ""
 
 

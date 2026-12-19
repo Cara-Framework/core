@@ -25,15 +25,16 @@ class RecordRequestMetrics(Middleware):
         start_time = time.time()
         request.start_time = start_time
 
-        response: Response = await get_response(request)
-
-        elapsed_ms = int((time.time() - start_time) * 1000)
-
-        if elapsed_ms > self.SLOW_REQUEST_THRESHOLD_MS:
-            path = PathRedaction.loggable_path(request.path, self.application)
-            Log.warning(
-                f"Slow request: {request.method} {path} took {elapsed_ms}ms",
-                category="app.http.requests",
-            )
-
-        return response
+        # Measured in ``finally``: every 4xx/5xx leaves the pipeline as a
+        # raised exception, and the slowest requests of an incident (a
+        # statement timeout, a slow refusal) are exactly those.
+        try:
+            return await get_response(request)
+        finally:
+            elapsed_ms = int((time.time() - start_time) * 1000)
+            if elapsed_ms > self.SLOW_REQUEST_THRESHOLD_MS:
+                path = PathRedaction.loggable_path(request.path, self.application)
+                Log.warning(
+                    f"Slow request: {request.method} {path} took {elapsed_ms}ms",
+                    category="app.http.requests",
+                )

@@ -21,6 +21,7 @@ from . import (
     _ModelStructureDiscovery,
     _SeparateForeignKeyDiscovery,
 )
+from .ModelDeclarationRefused import ModelDeclarationRefused
 
 _logger = logging.getLogger("cara.migrations.discoverer")
 
@@ -189,6 +190,12 @@ class ModelDiscoverer:
                             # Add file path to model info
                             model_info["file"] = str(item)
                             models.append(model_info)
+                    except ModelDeclarationRefused:
+                        # A model discovery READ but whose declaration it
+                        # cannot: skipping it would drop the whole table from
+                        # ``make:migration --overwrite`` and blind
+                        # ``migrations:check`` / ``schema:check`` to it.
+                        raise
                     except Exception as e:
                         # Skip files that can't be parsed, but make it
                         # visible: a syntax-broken model silently excluded
@@ -374,7 +381,7 @@ class ModelDiscoverer:
     _extract_separate_foreign_key_definition = (
         _SeparateForeignKeyDiscovery._extract_separate_foreign_key_definition
     )
-    _foreign_key_arg = staticmethod(_ModelFieldDiscovery._model_discovery_foreign_key_arg)
+    _foreign_key_arg = _ModelFieldDiscovery._model_discovery_foreign_key_arg
     _is_foreign_key_field = _ModelFieldDiscovery._model_discovery_is_foreign_key_field
     _is_separate_foreign_key_call = (
         _ModelFieldDiscovery._model_discovery_is_separate_foreign_key_call

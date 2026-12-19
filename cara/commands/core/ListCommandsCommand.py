@@ -11,7 +11,7 @@ from collections import defaultdict
 from typing import Any
 
 from cara.commands.CommandBase import CommandBase
-from cara.decorators import command, get_registered_commands
+from cara.decorators import command
 from cara.exceptions import CaraException
 
 
@@ -86,7 +86,7 @@ class ListCommandsCommand(CommandBase):
             commands = self._get_command_data()
         except Exception as e:
             self.error(f"❌ Failed to retrieve commands: {e}")
-            return
+            return 1
 
         # Apply filters
         filtered_commands = self._apply_filters(commands, filter, category)
@@ -110,8 +110,15 @@ class ListCommandsCommand(CommandBase):
             self._output_basic(filtered_commands)
 
     def _get_command_data(self) -> list[dict[str, Any]]:
-        """Get command data from registered commands."""
-        registered_commands = get_registered_commands()
+        """Every command the CLI runner registered.
+
+        The runner, not the ``@command`` registry: application commands come
+        in through ``register_custom_command`` and never touch the decorator,
+        so the decorator registry listed the framework's commands only.
+        """
+        registered_commands = list(
+            self.application.make("commands").runner.registered_commands.values()
+        )
 
         if not registered_commands:
             raise CaraException("No commands are registered")
@@ -135,7 +142,13 @@ class ListCommandsCommand(CommandBase):
             "help": getattr(cmd_class, "help", ""),
             "class_name": cmd_class.__name__,
             "module": cmd_class.__module__,
-            "options": getattr(cmd_class, "options", {}),
+            # The names of the option declarations the runner builds the CLI
+            # from (names only: a declaration carries a Python ``type``,
+            # which ``--json`` could not serialize).
+            "options": [
+                str(option.get("name", ""))
+                for option in getattr(cmd_class, "_cli_options", None) or []
+            ],
         }
 
     def _apply_filters(

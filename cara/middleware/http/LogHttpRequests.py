@@ -21,7 +21,7 @@ from cara.http import Request, Response
 from cara.logging import CategoryFilter
 from cara.middleware.http.PathRedaction import PathRedaction
 from cara.middleware.Middleware import Middleware
-from cara.support import mask_ip
+from cara.support import escape_log_controls, mask_ip
 
 # Query params whose values must never land in access logs. Hitting any of
 # these by accident (links, redirects, mis-placed auth) leaks the secret to
@@ -73,42 +73,13 @@ def _redact_query_string(query: str) -> str:
     return _SENSITIVE_PARAM_RE.sub(lambda m: f"{m.group(1)}=[REDACTED]", query)
 
 
-# Per the ASGI spec, ``scope["path"]`` is the URL-DECODED path — so a
-# request to ``/foo%0Abar`` reaches the middleware as ``/foo\nbar``
-# with a real newline. Logging that straight into the access log
-# splits one logical entry across two lines (log forging — the
-# attacker plants a synthetic "successful admin action" entry under
-# their own request), and a ``%1B`` (ESC) decodes to ``\x1b`` which
-# terminal log viewers honour as a real ANSI control sequence
-# (``\x1b[2K`` clears the prior line, ``\x1b[31m`` re-colours
-# subsequent output to mimic an error). Same risk on the
-# attacker-controlled ``User-Agent`` header in the debug-level
-# headers dump.
-#
-# Replace every C0 (``\x00..\x1f``) + DEL (``\x7f``) + C1
-# (``\x80..\x9f``) byte with its ``%XX`` substitute. Preserves the
-# URL-style "looks like an encoded escape" rendering so the entry
-# stays human-readable but no character can break line structure or
-# inject terminal sequences. Non-control Unicode (Turkish chars,
-# emoji, accented letters) passes through unchanged — they're not
-# injection vectors.
-#
-# One compiled character class rather than a per-character Python loop: this
-# runs over the path and the query string of EVERY request (and over every
-# header value when the header dump is on), and almost none of them contain a
-# control character — the regex answers that in one C-level scan.
-_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
-
-
-def _percent_encode(match: re.Match[str]) -> str:
-    return f"%{ord(match.group()):02X}"
-
-
-def _sanitize_log_path(value: str) -> str:
-    """Return ``value`` with C0/DEL/C1 control chars %-encoded."""
-    if not value:
-        return value
-    return _CONTROL_CHARS.sub(_percent_encode, value)
+# Per the ASGI spec, ``scope["path"]`` is the URL-DECODED path, so
+# ``/foo%0Abar`` arrives with a real newline and ``%1B`` with a real ESC;
+# the ``User-Agent`` of the debug header dump is the client's to choose.
+# The success line is built here as an f-string (it carries its own colour
+# codes), so its fields are escaped here, with the logger's own escaping
+# (``escape_log_controls``) that every ``%s`` argument of every log call gets.
+_sanitize_log_path = escape_log_controls
 
 
 def _redact_headers(headers: list) -> dict:

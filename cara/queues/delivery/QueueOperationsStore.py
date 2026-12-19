@@ -270,8 +270,14 @@ class QueueOperationsStore:
         queue: str | None = None,
         exclude_replayed_by: str | None = None,
         excluded_after_seconds: int = 0,
+        completed_since: Any | None = None,
     ) -> int:
         """Count terminal ledger rows awaiting replay, optionally for one queue.
+
+        ``completed_since`` keeps only the rows that went terminal at or after
+        that instant (a timezone-aware datetime or an ISO-8601 string WITH its
+        offset: ``completed_at`` is TIMESTAMPTZ), so "dead letters in the last
+        day" reads the ledger the relay settles, never a table nobody writes.
 
         ``exclude_replayed_by`` drops the rows of chains that replayer already
         tried once (the chain root rule of ``list_dead_lettered_deliveries``)
@@ -284,6 +290,9 @@ class QueueOperationsStore:
         if queue is not None:
             conditions += " AND queue = %s"
             bindings.append(queue)
+        if completed_since is not None:
+            conditions += " AND completed_at >= %s"
+            bindings.append(completed_since)
         if exclude_replayed_by is not None:
             conditions += (
                 " AND NOT (completed_at < NOW() - make_interval(secs => %s) "

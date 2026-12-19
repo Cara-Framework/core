@@ -158,6 +158,13 @@ def infer_value_schema(
         return dict(ANY_SCHEMA)
     if isinstance(node, ast.Constant):
         return const_schema(node)
+    # ``a != b`` / ``lo <= x < hi`` / ``not a`` — Python defines these as
+    # ``bool`` whatever the operands are. (``a and b`` / ``a or b`` are not:
+    # they return an operand, see the ``BoolOp`` branch below.)
+    if isinstance(node, ast.Compare) or (
+        isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not)
+    ):
+        return {"type": "boolean"}
     if isinstance(node, (ast.List, ast.Tuple)):
         # A copy, as everywhere else: handing out the shared ``ANY_SCHEMA``
         # let one caller's in-place edit retype every unknown value after it.
@@ -198,11 +205,11 @@ def infer_value_schema(
         # nullable branch. Preserve the other branch's registered helper/ref
         # schema instead of letting the generic ``{}`` sentinel erase it.
         if _is_none_literal(node.body):
-            return _nullable(
+            return nullable(
                 infer_value_schema(node.orelse, locals_map, call_types),
             )
         if _is_none_literal(node.orelse):
-            return _nullable(
+            return nullable(
                 infer_value_schema(node.body, locals_map, call_types),
             )
         body = infer_value_schema(node.body, locals_map, call_types)
@@ -242,7 +249,7 @@ def infer_value_schema(
             for schema, value in zip(schemas, node.values, strict=True)
         ):
             merged = _with_open_keys(_without_enums(merged))
-        return _nullable(merged) if any(map(_is_none_literal, node.values)) else merged
+        return nullable(merged) if any(map(_is_none_literal, node.values)) else merged
     return dict(ANY_SCHEMA)
 
 
@@ -282,9 +289,19 @@ def _with_open_keys(schema: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _nullable(schema: dict[str, Any]) -> dict[str, Any]:
+def nullable(schema: dict[str, Any]) -> dict[str, Any]:
+    """``schema``, or ``null``.
+
+    A reference is wrapped as ``{"allOf": [ref], "nullable": true}``: in
+    OpenAPI 3.0 every key beside a ``$ref`` is ignored, so ``{"$ref": ...,
+    "nullable": true}`` told a client generator the value is never null
+    (Synkronus: ``OrderResource.channel`` and 30 more keys, cold hunt
+    2026-12-19).
+    """
     if schema == ANY_SCHEMA:
         return dict(ANY_SCHEMA)
+    if "$ref" in schema:
+        return {"allOf": [{"$ref": schema["$ref"]}], "nullable": True}
     out = dict(schema)
     out["nullable"] = True
     return out
@@ -310,9 +327,9 @@ def unify(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
         # Two references (``$ref`` / ``allOf``): the same one, nullable on
         # either side, is that reference. Two different ones are not the
         # first of them.
-        if _less_nullable(a) != _less_nullable(b):
+        if _reference(a) != _reference(b):
             return dict(ANY_SCHEMA)
-        return {**a, "nullable": True}
+        return nullable(_reference(a))
     # Keys are named only where both branches name theirs: an object one
     # branch builds from a literal and the other gets from a helper is an
     # object, with no key this can vouch for.
@@ -365,8 +382,14 @@ def unify(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
 _OPEN_MARKERS = ("additionalProperties", "x-fields-partial")
 
 
-def _less_nullable(schema: dict[str, Any]) -> dict[str, Any]:
-    return {key: value for key, value in schema.items() if key != "nullable"}
+def _reference(schema: dict[str, Any]) -> dict[str, Any]:
+    """The reference ``schema`` names, without its nullability: ``{"allOf":
+    [ref], "nullable": true}`` (what :func:`nullable` makes) is ``ref``."""
+    core = {key: value for key, value in schema.items() if key != "nullable"}
+    parts = core.get("allOf")
+    if set(core) == {"allOf"} and isinstance(parts, list) and len(parts) == 1:
+        return dict(parts[0])
+    return core
 
 
 def dict_payload(node: ast.AST) -> ast.Dict | None:

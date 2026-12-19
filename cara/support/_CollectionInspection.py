@@ -38,9 +38,9 @@ def _collection_skip(self, number: int):
         A new Collection instance with the remaining items.
     """
     if number < 0:
-        return self.__class__(self._items)
+        return self.__class__(self._values())
 
-    return self.__class__(self._items[number:])
+    return self[number:]
 
 
 def _collection_first(self, callback=None, default=None):
@@ -66,9 +66,7 @@ def _collection_first(self, callback=None, default=None):
 
     # A keyed collection (``group_by`` / ``key_by`` / ``count_by``) has no
     # index 0: ``filtered[0]`` was a KeyError. Its first item is its first value.
-    if isinstance(filtered._items, dict):
-        return next(iter(filtered._items.values()))
-    return filtered[0]
+    return filtered._values()[0]
 
 
 def _collection_last(self, callback=None, default=None):
@@ -92,9 +90,7 @@ def _collection_last(self, callback=None, default=None):
     if not filtered:
         return default if default is not None else None
 
-    if isinstance(filtered._items, dict):
-        return next(reversed(filtered._items.values()))
-    return filtered[-1]
+    return filtered._values()[-1]
 
 
 def _collection_sole(self, callback=None):
@@ -123,7 +119,7 @@ def _collection_sole(self, callback=None):
     elif count > 1:
         raise InvalidArgumentException("Collection contains more than one item")
 
-    return filtered[0]
+    return filtered._values()[0]
 
 
 _NO_VALUE = object()
@@ -189,7 +185,7 @@ def _collection_avg(self, key=None):
     mixed ``Decimal``/``float`` money collection into a silent zero.
     Unknown is ``NULL``, never ``0``.
     """
-    items = (self._get_value(key) or []) if key is not None else self._items
+    items = (self._get_value(key) or []) if key is not None else self._values()
     if not items:
         return None
     return sum(items) / len(items)
@@ -216,7 +212,7 @@ def _collection_median(self, key=None):
     literal ``0``, so "no data" and "this data is not comparable" were
     reported as a real measurement of zero.
     """
-    items = (self._get_value(key) or []) if key is not None else self._items
+    items = (self._get_value(key) or []) if key is not None else self._values()
 
     if not items:
         return None
@@ -247,7 +243,7 @@ def _collection_mode(self, key=None):
     Returns:
         The mode value or None if the collection is empty.
     """
-    items = (self._get_value(key) or []) if key is not None else self._items
+    items = (self._get_value(key) or []) if key is not None else self._values()
 
     if not items:
         return None
@@ -294,7 +290,7 @@ def _collection_max(self, key=None):
     Pre-fix an empty or unorderable collection answered ``0``, which reads
     as a genuine ceiling of zero to every caller above it.
     """
-    items = (self._get_value(key) or []) if key is not None else self._items
+    items = (self._get_value(key) or []) if key is not None else self._values()
 
     if not items:
         return None
@@ -320,7 +316,7 @@ def _collection_min(self, key=None):
     Pre-fix an empty or unorderable collection answered ``0``, which reads
     as a genuine floor of zero to every caller above it.
     """
-    items = (self._get_value(key) or []) if key is not None else self._items
+    items = (self._get_value(key) or []) if key is not None else self._values()
 
     if not items:
         return None
@@ -356,7 +352,8 @@ def _collection_split_in(self, groups: int):
     if groups <= 0:
         return self.__class__([])
 
-    size = len(self._items)
+    values = self._values()
+    size = len(values)
     base_size = size // groups
     extra = size % groups
 
@@ -368,7 +365,7 @@ def _collection_split_in(self, groups: int):
         if group_size == 0:
             result.append(self.__class__([]))
         else:
-            result.append(self.__class__(self._items[start : start + group_size]))
+            result.append(self.__class__(values[start : start + group_size]))
             start += group_size
 
     return self.__class__(result)
@@ -387,7 +384,7 @@ def _collection_collapse(self):
     return self.__class__(items)
 
 
-def _collection_contains(self, key, value=None):
+def _collection_contains(self, key, value=_NO_VALUE):
     """
     Determines if the collection contains a given item or key-value pair.
 
@@ -398,16 +395,21 @@ def _collection_contains(self, key, value=None):
     Returns:
         True if the collection contains the item, False otherwise.
     """
-    if value is not None:
+    # An OMITTED value, not a None one: ``contains("deleted_at", None)`` asks
+    # for a row whose ``deleted_at`` is None, and read as omitted it became
+    # ``"deleted_at" in self``.
+    if value is not _NO_VALUE:
         return self.contains(lambda x: self._data_get(x, key) == value)
 
+    # Whether any item passes, not whether the first match is not None: a
+    # matching None item answered False.
     if self._check_is_callable(key, raise_exception=False):
-        return self.first(key) is not None
+        return any(key(item) for item in self)
 
     return key in self
 
 
-def _collection_doesnt_contain(self, key, value=None):
+def _collection_doesnt_contain(self, key, value=_NO_VALUE):
     """
     Determines if the collection does not contain a given item or key-value pair.
 
@@ -442,10 +444,10 @@ def _collection_count_by(self, callback=None):
         A new Collection instance with the counts.
     """
     if callback is None:
-        return self.__class__(dict(Counter(self._items)))
+        return self.__class__(dict(Counter(self._values())))
 
     counts = {}
-    for item in self._items:
+    for item in self._values():
         key = callback(item) if callable(callback) else self._data_get(item, callback)
         if key in counts:
             counts[key] += 1
@@ -510,21 +512,22 @@ def _collection_diff_keys(self, items):
 
 def _collection_each(self, callback):
     """
-    Iterates over the items in the collection and applies the callback to each item.
+    Calls the callback with each item and its key (a list's index); a
+    ``False`` answer stops.
+
+    The callback's answer never replaces the item (``models.each(lambda m, k:
+    m.save())`` turned every model into True): replacing is ``transform``.
 
     Args:
-        callback: The callback to apply to each item.
+        callback: The callback to call with each item.
 
     Returns:
-        The collection instance.
+        The collection instance, unchanged.
     """
     self._check_is_callable(callback)
 
-    for k, v in enumerate(self):
-        result = callback(v, k)
-        if result is False:
+    for k, v in self._pairs():
+        if callback(v, k) is False:
             break
-        elif result is not None:
-            self[k] = result
 
     return self

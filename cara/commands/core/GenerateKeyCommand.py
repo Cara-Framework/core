@@ -12,7 +12,11 @@ from pathlib import Path
 from cara.commands.CommandBase import CommandBase
 from cara.decorators import command
 from cara.exceptions import InvalidArgumentException, StorageException
+from cara.security import require_independent_signing_key
 from cara.support import paths
+
+# Entropy floor on the random bytes, independent of the encoding.
+_MIN_RANDOM_BYTES = 16
 
 
 @command(
@@ -28,7 +32,10 @@ from cara.support import paths
         },
         {
             "name": "--length",
-            "help": "Key length in bytes (default: 32, min: 16, max: 256)",
+            "help": (
+                "Random bytes in the key (default: 32, min: 16, max: 256); "
+                "the written APP_KEY must also reach 32 bytes"
+            ),
             "type": int,
             "default": None,
             "is_flag": False,
@@ -78,7 +85,7 @@ class GenerateKeyCommand(CommandBase):
             self.info(
                 "💡 Create a .env file first or run this command from the project root"
             )
-            return
+            return 1
 
         # Validate and parse parameters
         try:
@@ -86,11 +93,10 @@ class GenerateKeyCommand(CommandBase):
             key_encoding = self._parse_encoding(encoding)
         except Exception as e:
             self.error(f"❌ Parameter error: {e}")
-            return
+            return 1
 
         # Production safety check
         if self._is_production() and not self.option("force"):
-            current_key = self._get_current_key()
             self.warning(
                 "⚠️  You are about to generate a new application key in PRODUCTION!"
             )
@@ -98,19 +104,16 @@ class GenerateKeyCommand(CommandBase):
                 "   This will invalidate all existing sessions and encrypted data!"
             )
 
-            if current_key:
-                self.warning(f"   Current key: {current_key[:20]}...")
-
             if not self._confirm_production():
                 self.info("❌ Key generation aborted by user.")
-                return
+                return 1
 
         # Generate key
         try:
             new_key = self._generate_key(key_length, key_encoding)
         except Exception as e:
             self.error(f"❌ Key generation failed: {e}")
-            return
+            return 1
 
         # Get current key for comparison
         current_key = self._get_current_key()
@@ -125,10 +128,18 @@ class GenerateKeyCommand(CommandBase):
             self._update_env_file(new_key, current_key, key_length, key_encoding)
         except Exception as e:
             self.error(f"❌ {e}")
-            return
+            return 1
 
     def _parse_length(self, length: str | None) -> int:
-        """Parse and validate key length parameter."""
+        """Parse and validate key length parameter.
+
+        Two floors hold, and neither stands in for the other: here the
+        entropy floor on the RANDOM bytes (128 bits, whatever the encoding),
+        and in ``_generate_key`` the floor the APP_KEY's consumers apply to
+        the WRITTEN string. ``--length 14 --encoding hex`` writes 32 bytes
+        but carries only 112 random bits; ``--length 16 --encoding base64``
+        carries 128 bits but writes 29 bytes.
+        """
         if length is None:
             return 32
 
@@ -136,9 +147,10 @@ class GenerateKeyCommand(CommandBase):
             key_length = int(length)
             if key_length <= 0:
                 raise InvalidArgumentException("Length must be a positive integer")
-            if key_length < 16:
+            if key_length < _MIN_RANDOM_BYTES:
                 raise InvalidArgumentException(
-                    "Length should be at least 16 for security"
+                    f"Length must be at least {_MIN_RANDOM_BYTES} random bytes "
+                    f"({_MIN_RANDOM_BYTES * 8} bits)"
                 )
             if key_length > 256:
                 raise InvalidArgumentException("Length should not exceed 256")
@@ -160,15 +172,29 @@ class GenerateKeyCommand(CommandBase):
         return encoding
 
     def _generate_key(self, length: int = 32, encoding: str = "base64") -> str:
-        """Generate a secure random key with specified length and encoding."""
+        """Generate a secure random key with specified length and encoding.
+
+        The written string must pass the same floor its consumers apply
+        (``SignedToken``, ``Cursor``, ``opaque_reference``, production boot):
+        ``--length 16`` gave a 29-byte ``base64:`` key that every one of them
+        refused while this command reported success.
+        """
         if encoding == "base64":
-            return f"base64:{secrets.token_urlsafe(length)}"
+            key = f"base64:{secrets.token_urlsafe(length)}"
         elif encoding == "hex":
-            return f"hex:{secrets.token_hex(length)}"
+            key = f"hex:{secrets.token_hex(length)}"
         elif encoding == "raw":
-            return secrets.token_urlsafe(length)
+            key = secrets.token_urlsafe(length)
         else:
             raise InvalidArgumentException(f"Unsupported encoding: {encoding}")
+        try:
+            require_independent_signing_key(value=key, variable_name="APP_KEY")
+        except RuntimeError as exc:
+            raise InvalidArgumentException(
+                f"--length {length} with {encoding} encoding gives a "
+                f"{len(key.encode('utf-8'))}-byte key: {exc}"
+            ) from exc
+        return key
 
     def _get_current_key(self) -> str | None:
         """Get current APP_KEY value from .env file."""
@@ -197,8 +223,11 @@ class GenerateKeyCommand(CommandBase):
         self.info(f"   Encoding: {encoding}")
         self.info(f"   .env file: {self.env_file}")
 
+        # Key material is never echoed in part: a prefix of a secret in a
+        # terminal or CI log is a leak. ``--show`` is the one opt-in, and it
+        # prints only the NEW key.
         if current_key:
-            self.info(f"   Current key: {current_key[:20]}...")
+            self.info("   Current key: present")
             self.info("   Action: Would REPLACE existing key")
         else:
             self.info("   Current key: None")
@@ -207,9 +236,7 @@ class GenerateKeyCommand(CommandBase):
         if self.option("show"):
             self.info(f"\n🔑 Generated key preview: {new_key}")
         else:
-            self.info(
-                f"\n🔑 Generated key preview: {new_key[:20]}... (use --show to see full key)"
-            )
+            self.info("\n🔑 Generated key: not printed (use --show to see it)")
 
     def _update_env_file(
         self, new_key: str, current_key: str | None, length: int, encoding: str
@@ -221,7 +248,7 @@ class GenerateKeyCommand(CommandBase):
         self.info(f"   .env file: {self.env_file}")
 
         if current_key:
-            self.info(f"   Current key: {current_key[:20]}...")
+            self.info("   Current key: present")
             self.info("   Action: Replacing existing key")
         else:
             self.info("   Current key: None")
@@ -238,7 +265,7 @@ class GenerateKeyCommand(CommandBase):
             if self.option("show"):
                 self.info(f"🔑 New key: {new_key}")
             else:
-                self.info(f"🔑 New key: {new_key[:20]}... (use --show to see full key)")
+                self.info("🔑 New key: not printed (use --show to see it)")
 
             self.info("\n💡 Important Notes:")
             self.info("   • All existing sessions will be invalidated")

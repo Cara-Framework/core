@@ -50,10 +50,10 @@ class MakeMailCommand(CommandBase):
             mail_info = self._prepare_mail_info(name)
         except InvalidArgumentException as e:
             self.error(f"❌ {e}")
-            return
+            return 1
 
         if self._check_existing_file(mail_info):
-            return
+            return 1
 
         if self.option("dry"):
             self._show_dry_run(mail_info)
@@ -63,6 +63,7 @@ class MakeMailCommand(CommandBase):
             self._generate_mail(mail_info)
         except Exception as e:
             self.error(f"❌ Failed to generate mail: {e}")
+            return 1
 
     def _prepare_mail_info(self, name: str) -> dict:
         """Prepare mail information."""

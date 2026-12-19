@@ -6,7 +6,6 @@ This module provides utilities for dynamically loading CLI command classes from 
 
 from __future__ import annotations
 
-import contextlib
 import importlib
 import pkgutil
 
@@ -27,13 +26,18 @@ class CommandLoader:
         return self.custom_commands
 
     def load(self):
-        try:
-            module = importlib.import_module(self.package)
-        except ImportError:
-            return
+        """Import the package and every module in it, so each command's
+        ``@CommandRegistry`` decorator runs.
+
+        An ImportError propagates. Optional dependency groups never raise
+        here: every core module imports with ``psycopg2``/``faker``/``pika``/
+        ``redis`` absent and defers them to call time
+        (``OptionalDependencyError``). An ImportError at load is therefore a
+        defect, and swallowing it (as this loop once did) made the broken
+        command vanish behind Typer's "No such command" with no traceback.
+        """
+        module = importlib.import_module(self.package)
         if not hasattr(module, "__path__"):
             return
         for _, name, _ in pkgutil.iter_modules(module.__path__):
-            full = f"{self.package}.{name}"
-            with contextlib.suppress(ImportError):
-                importlib.import_module(full)
+            importlib.import_module(f"{self.package}.{name}")

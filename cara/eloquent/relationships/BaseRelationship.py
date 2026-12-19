@@ -143,7 +143,7 @@ class BaseRelationship:
         )
         return query
 
-    def joins(self, builder, clause=None):
+    def joins(self, builder, clause="inner"):
         """Helper method for adding join clauses to a relationship."""
         other_table = self.get_builder().get_table_name()
         local_table = builder.get_table_name()
@@ -176,15 +176,16 @@ class BaseRelationship:
         # Laravel parity: build the correlated subquery from the RELATED
         # model's own query (so its global scopes apply, not the parent's).
         def _make_sub(_unused_new):
-            sub = self.get_builder()
-            return (
-                agg_fn(sub)
-                .where_column(
-                    f"{related_table}.{self.foreign_key}",
-                    f"{builder.get_table_name()}.{self.local_key}",
-                )
-                .when(callback, lambda qq: callback(qq))
+            sub = agg_fn(self.get_builder()).where_column(
+                f"{related_table}.{self.foreign_key}",
+                f"{builder.get_table_name()}.{self.local_key}",
             )
+            # The constraint is applied directly. Passed to ``when()`` as its
+            # condition, the callback was CALLED as the condition, with no
+            # argument, and every constrained ``with_count`` raised TypeError.
+            if callback is not None:
+                callback(sub)
+            return sub
 
         return builder.add_select(alias, _make_sub)
 

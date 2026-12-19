@@ -7,7 +7,8 @@ actually sleeping::
 
     # production
     Sleep.for_(250).milliseconds()
-    await Sleep.for_(2).seconds().async_sleep()
+    await Sleep.for_(2).async_sleep()
+    await Sleep.for_(250).async_sleep("milliseconds")
 
     # test
     Sleep.fake()
@@ -20,7 +21,9 @@ Implements:
 
 * ``Sleep.for_(n).seconds()`` / ``.milliseconds()`` / ``.microseconds()``
   / ``.minutes()`` — terminal blocking sleeps.
-* ``.async_sleep()`` — terminal awaitable sleep.
+* ``.async_sleep(unit="seconds")`` — terminal awaitable sleep, in the same
+  units. It is an alternative to the unit methods, not a step after one:
+  they already block and return None.
 * Fake mode with sequence assertions and total-elapsed assertions.
 
 All durations normalise to seconds internally so test assertions
@@ -37,15 +40,25 @@ from typing import ClassVar
 class Sleep:
     """Fluent, testable wrapper around blocking + async sleeps."""
 
-    __slots__ = ("_seconds",)
+    __slots__ = ("_duration",)
 
     # When True, sleeps are recorded into ``_recorded`` instead of
     # actually invoking ``time.sleep`` / ``asyncio.sleep``.
     _faking: ClassVar[bool] = False
     _recorded: ClassVar[list[float]] = []
 
-    def __init__(self, seconds: float) -> None:
-        self._seconds = float(seconds)
+    # Seconds per unit: the one table both the blocking and the awaitable
+    # sleep read, so ``for_(250)`` means the same in either.
+    _UNITS: ClassVar[dict[str, float]] = {
+        "microseconds": 1 / 1_000_000.0,
+        "milliseconds": 1 / 1000.0,
+        "seconds": 1.0,
+        "minutes": 60.0,
+    }
+
+    def __init__(self, duration: float) -> None:
+        # In no unit yet: the terminal call names it.
+        self._duration = float(duration)
 
     # ── Builders ────────────────────────────────────────────────────
 
@@ -55,23 +68,36 @@ class Sleep:
         return cls(duration)
 
     def seconds(self) -> None:
-        self._dispatch(self._seconds)
+        self._dispatch(self._in_seconds("seconds"))
 
     def milliseconds(self) -> None:
-        self._dispatch(self._seconds / 1000.0)
+        self._dispatch(self._in_seconds("milliseconds"))
 
     def microseconds(self) -> None:
-        self._dispatch(self._seconds / 1_000_000.0)
+        self._dispatch(self._in_seconds("microseconds"))
 
     def minutes(self) -> None:
-        self._dispatch(self._seconds * 60.0)
+        self._dispatch(self._in_seconds("minutes"))
 
-    async def async_sleep(self) -> None:
-        """Awaitable variant — uses ``asyncio.sleep`` (or fake recorder)."""
+    async def async_sleep(self, unit: str = "seconds") -> None:
+        """Awaitable variant — uses ``asyncio.sleep`` (or fake recorder).
+
+        ``unit`` is one of the unit methods' names; it used to be ignored,
+        so ``for_(250).async_sleep()`` meant as milliseconds slept 250 s.
+        """
+        seconds = self._in_seconds(unit)
         if Sleep._faking:
-            Sleep._recorded.append(self._seconds)
+            Sleep._recorded.append(seconds)
             return
-        await asyncio.sleep(self._seconds)
+        await asyncio.sleep(seconds)
+
+    def _in_seconds(self, unit: str) -> float:
+        try:
+            return self._duration * Sleep._UNITS[unit]
+        except KeyError:
+            raise ValueError(
+                f"Unknown sleep unit {unit!r}; use one of {', '.join(Sleep._UNITS)}"
+            ) from None
 
     # ── Dispatch ───────────────────────────────────────────────────
 

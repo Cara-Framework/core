@@ -114,3 +114,32 @@ def test_domain_ownership_debt_is_exact_and_shrink_only(tmp_path):
         "    pass\n",
     )
     assert any("stale" in finding.message for finding in DomainOwnership.scan(manifest))
+
+
+def test_service_cannot_import_another_domain_package_from_the_barrel(tmp_path):
+    """``from app.repositories import pricing`` binds pricing's whole
+    repository package. The symbol map held only module stems and public
+    names, so a domain folder name resolved to nothing and the reach passed."""
+    _repositories(tmp_path)
+    write(
+        tmp_path / "app" / "services" / "catalog" / "ProductService.py",
+        "from app.repositories import pricing\n"
+        "class ProductService:\n"
+        "    def run(self):\n"
+        "        return pricing.PriceRepository()\n",
+    )
+
+    findings = DomainOwnership.scan(make_manifest(tmp_path))
+
+    assert len(findings) == 1
+    assert "pricing belongs to domain(s) pricing, not catalog" in findings[0].message
+
+
+def test_service_may_import_its_own_domain_package_from_the_barrel(tmp_path):
+    _repositories(tmp_path)
+    write(
+        tmp_path / "app" / "services" / "catalog" / "ProductService.py",
+        "from app.repositories import catalog\nclass ProductService:\n    pass\n",
+    )
+
+    assert DomainOwnership.scan(make_manifest(tmp_path)) == []

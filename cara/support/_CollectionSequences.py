@@ -30,7 +30,7 @@ def _collection_skip_while(self, callback):
     """
     predicate = callback if callable(callback) else lambda item: item == callback
 
-    items = list(self._items)
+    items = list(self._values())
     index = 0
     while index < len(items) and predicate(items[index]):
         index += 1
@@ -50,7 +50,7 @@ def _collection_skip_until(self, callback):
     """
     predicate = callback if callable(callback) else lambda item: item == callback
 
-    items = list(self._items)
+    items = list(self._values())
     index = 0
     while index < len(items) and not predicate(items[index]):
         index += 1
@@ -71,7 +71,7 @@ def _collection_take_while(self, callback):
     predicate = callback if callable(callback) else lambda item: item == callback
 
     taken = []
-    for item in self._items:
+    for item in self._values():
         if not predicate(item):
             break
         taken.append(item)
@@ -92,7 +92,7 @@ def _collection_take_until(self, callback):
     predicate = callback if callable(callback) else lambda item: item == callback
 
     taken = []
-    for item in self._items:
+    for item in self._values():
         if predicate(item):
             break
         taken.append(item)
@@ -118,7 +118,7 @@ def _collection_chunk_while(self, callback):
     chunks = []
     current = None
 
-    for item in self._items:
+    for item in self._values():
         if current is None:
             current = [item]
         elif callback(item, self.__class__(current)):
@@ -188,7 +188,7 @@ def _collection_after(self, value, strict=False):
     Returns:
         The following item, or None if there is no match or it is the last item.
     """
-    items = list(self._items)
+    items = list(self._values())
 
     for index, item in enumerate(items):
         if callable(value):
@@ -217,7 +217,7 @@ def _collection_before(self, value, strict=False):
     Returns:
         The preceding item, or None if there is no match or it is the first item.
     """
-    items = list(self._items)
+    items = list(self._values())
 
     for index, item in enumerate(items):
         if callable(value):
@@ -293,7 +293,7 @@ def _collection_map_spread(self, callback):
         A new Collection instance with the mapped items.
     """
     self._check_is_callable(callback)
-    return self.__class__([callback(*item) for item in self._items])
+    return self.__class__([callback(*item) for item in self._values()])
 
 
 def _collection_where_instance_of(self, types):
@@ -309,7 +309,7 @@ def _collection_where_instance_of(self, types):
     if not isinstance(types, tuple):
         types = (types,)
 
-    return self.__class__([item for item in self._items if isinstance(item, types)])
+    return self.__class__([item for item in self._values() if isinstance(item, types)])
 
 
 def _collection_cross_join(self, *lists):
@@ -322,7 +322,7 @@ def _collection_cross_join(self, *lists):
     Returns:
         A new Collection of lists, one per combination.
     """
-    sequences = [list(self._items)]
+    sequences = [list(self._values())]
     for other in lists:
         sequences.append(list(self._get_items(other)))
 

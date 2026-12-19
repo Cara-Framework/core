@@ -27,7 +27,7 @@ from .ControllerContract import ControllerContract
 from .ControllerResponse import ControllerResponse
 from .EnvelopeNames import EnvelopeNames
 from .FormRequestSchemaExtractor import request_query_parameters
-from .Inference import resource_ref
+from .Inference import nullable, resource_ref
 from .InvalidHeaderComponent import InvalidHeaderComponent
 from .MiddlewareHeaders import MiddlewareHeaders
 from .Routes import openapi_path, path_params
@@ -211,7 +211,7 @@ def build_spec(
             if is_list:
                 data_schema = {"type": "array", "items": resource_ref(resource_name)}
             if action_key in null_actions:
-                data_schema = {**data_schema, "nullable": True}
+                data_schema = nullable(data_schema)
             mapped_routes += 1
         else:
             # Honest: no resource maps to this action (raw dict / no serializer).

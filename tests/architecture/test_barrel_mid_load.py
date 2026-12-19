@@ -2,7 +2,7 @@
 
 The exemption cases matter as much as the detections here: this rule fires on
 a shape that is written thousands of times legitimately, so a copy that got
-the pinned-first window or the module-object contract wrong would red a
+the ancestor rule or the module-object contract wrong would red a
 correct tree.
 """
 
@@ -66,9 +66,7 @@ def test_a_relative_sibling_import_resolves_to_the_same_package(tmp_path: Path) 
     assert _messages(tmp_path) != []
 
 
-def test_an_ancestor_barrel_import_is_a_finding_once_the_pin_window_has_closed(
-    tmp_path: Path,
-) -> None:
+def test_an_ancestor_barrel_import_is_a_finding(tmp_path: Path) -> None:
     # A subpackage import re-enters the package, so every name bound after it
     # can be observed half-built — including by this subpackage's own modules.
     _package(tmp_path, "from .catalog.Sync import Sync\nfrom .Report import Report\n")
@@ -80,23 +78,28 @@ def test_an_ancestor_barrel_import_is_a_finding_once_the_pin_window_has_closed(
     assert _messages(tmp_path) != []
 
 
-def test_a_leading_run_of_class_reexports_stays_inside_the_pin_window(
-    tmp_path: Path,
-) -> None:
-    # Consecutive ``from .X import X`` lines do not close the window: each
-    # binds its class on the barrel before the next one runs, so a subpackage
-    # loaded later always sees a real class. The marketplace packages'
-    # ``<Noun>Marketplace``-first inits depend on exactly this.
+def test_a_name_the_ancestor_binds_first_is_still_a_finding(tmp_path: Path) -> None:
+    # There is no "first-pinned" exemption: the barrel's first line
+    # ``from .Export import Export`` RUNS Export.py, and when Export.py loads
+    # ``app.services.catalog.Sync``, Sync asks for ``Export`` before the barrel
+    # has bound it and receives the half-built submodule.
     _package(tmp_path, CLASS_BARREL)
     write(
+        tmp_path / "app" / "services" / "Export.py",
+        "from app.services.catalog.Sync import Sync\n\n\nclass Export:\n    pass\n",
+    )
+    write(
         tmp_path / "app" / "services" / "catalog" / "Sync.py",
-        "from app.services import Report\n\n\nclass Sync:\n    pass\n",
+        "from app.services import Export\n\n\nclass Sync:\n    pass\n",
     )
 
-    assert _messages(tmp_path) == []
+    assert any(
+        "from app.services.Export import Export" in message
+        for message in _messages(tmp_path)
+    )
 
 
-def test_an_absolute_self_prefixed_import_also_closes_the_window(
+def test_an_absolute_self_prefixed_barrel_line_changes_nothing(
     tmp_path: Path,
 ) -> None:
     _package(
@@ -164,5 +167,55 @@ def test_a_checkout_under_a_directory_named_tests_is_still_scanned(
 def test_a_tests_directory_inside_the_product_is_still_skipped(tmp_path: Path) -> None:
     package = _package(tmp_path, CLASS_BARREL)
     write(package / "tests" / "test_export.py", "from app.services import Report\n")
+
+    assert _messages(tmp_path) == []
+
+
+LAZY_BARREL = (
+    "from cara._LazyExports import _install_lazy_exports\n\n"
+    "_LAZY_EXPORTS: dict[str, tuple[str, str]] = {\n"
+    '    "Export": (".Export", "Export"),\n'
+    '    "REPORT_LIMIT": (".Report", "REPORT_LIMIT"),\n'
+    '    "Report": (".Report", "Report"),\n'
+    '    "Sync": (".catalog", "Sync"),\n'
+    "}\n\n"
+    "_install_lazy_exports(__name__, _LAZY_EXPORTS)\n"
+)
+
+
+def test_a_lazy_barrel_entry_collides_like_the_eager_reexport(tmp_path: Path) -> None:
+    # While Export.py runs, the lazy lookup finds no ``Report`` class on a
+    # half-built ``Report`` submodule and the import falls back to
+    # ``sys.modules["app.services.Report"]`` — the module, not the class.
+    package = _package(tmp_path, LAZY_BARREL)
+    write(
+        package / "Export.py",
+        "from app.services import Report\n\n\nclass Export:\n    pass\n",
+    )
+
+    assert any(
+        "from app.services.Report import Report" in message
+        for message in _messages(tmp_path)
+    )
+
+
+def test_a_lazy_ancestor_barrel_entry_is_a_finding(tmp_path: Path) -> None:
+    _package(tmp_path, LAZY_BARREL)
+    write(
+        tmp_path / "app" / "services" / "catalog" / "Sync.py",
+        "from app.services import Export\n\n\nclass Sync:\n    pass\n",
+    )
+
+    assert _messages(tmp_path) != []
+
+
+def test_a_lazy_entry_that_does_not_collide_is_never_ambiguous(tmp_path: Path) -> None:
+    package = _package(tmp_path, LAZY_BARREL)
+    # ``REPORT_LIMIT`` lives in Report.py and ``Sync`` in a subpackage: neither
+    # name is a submodule of the barrel's own package.
+    write(
+        package / "Export.py",
+        "from app.services import REPORT_LIMIT, Sync\n\n\nclass Export:\n    pass\n",
+    )
 
     assert _messages(tmp_path) == []

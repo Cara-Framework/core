@@ -13,6 +13,8 @@ from inspect import signature
 from pathlib import Path
 from typing import Any
 
+from loguru import logger as _loguru_levels
+
 from cara.configuration import config
 from cara.logging.channels import ConsoleChannel, FileChannel, SlackChannel
 from cara.logging.SiblingSafeRetention import SiblingSafeRetention
@@ -38,6 +40,27 @@ def per_process_sink(path: str) -> str:
     if "}" in suffix:
         stem, suffix = path, ""
     return f"{stem}{{time:.{host}-{os.getpid()}}}{suffix}"
+
+
+def resolve_log_level(value: object) -> tuple[str, int]:
+    """A configured level as loguru's canonical ``(name, number)``.
+
+    The ONE level vocabulary of a channel, loguru's level registry: the
+    provider validates with it, the configurator hands its name to
+    ``logger.add`` and ``Logger`` filters on its number. A name is matched
+    case-insensitively (``info`` is ``INFO``) and must be a level loguru knows
+    (``TRACE`` and ``SUCCESS`` included); anything else raises ``ValueError``.
+    Three readers with three vocabularies let ``info`` pass the validator and
+    crash ``logger.add``, and let ``TRACE`` pass both and then fail every
+    uncategorized log line.
+    """
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"log level must be a level name, got {value!r}")
+    try:
+        level = _loguru_levels.level(value.strip().upper())
+    except ValueError as exc:
+        raise ValueError(f"unknown log level {value!r}") from exc
+    return level.name, int(level.no)
 
 
 class ChannelConfigurator:
@@ -96,7 +119,7 @@ class ChannelConfigurator:
                 raise ValueError(
                     "logging stack enables slack without logging.slack.WEBHOOK_URL"
                 )
-            slack_level = slack_options.get("LEVEL", "ERROR")
+            slack_level, _ = resolve_log_level(slack_options.get("LEVEL", "ERROR"))
             slack_sink = SlackChannel(slack_cfg, webhook)
             self._safe_add(
                 slack_sink,
@@ -118,7 +141,7 @@ class ChannelConfigurator:
             if not opts["ENABLED"]:
                 continue
 
-            level = opts.get("LEVEL", "DEBUG")
+            level, _ = resolve_log_level(opts.get("LEVEL", "DEBUG"))
             fmt = opts.get("FORMAT")
             sink_spec = opts.get("SINK")
             rotation = opts.get("ROTATION")

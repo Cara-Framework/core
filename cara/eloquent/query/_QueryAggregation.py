@@ -19,6 +19,9 @@ from cara.facades import Log
 from cara.support import Collection
 
 from ..schema import Schema
+from ._QuerySafety import _record_key
+from ._QuerySelection import _empty_query_state
+from .grammars.BaseGrammar import _clean_statement
 
 _logger = logging.getLogger("cara.eloquent.query")
 QueryBuilder: type
@@ -101,11 +104,7 @@ def _qb_to_sql(self):
         self
     """
 
-    self.run_scopes()
-    grammar = self.get_grammar()
-    sql = grammar.compile(self._action, qmark=False).to_sql()
-    if self._unions:
-        sql = self._append_unions_sql(sql, qmark=False)
+    sql, _bindings = self._compile_statement(qmark=False)
     return sql
 
 
@@ -131,16 +130,14 @@ def _qb_dump_sql(self, pretty: bool = True):
         sql, params = Model.active().where("id", 5).dump_sql()
     """
     # to_qmark() has a side effect of resetting the builder; take a copy first
-    # so subsequent calls on the original builder still work.
+    # so subsequent calls on the original builder still work. The dump IS the
+    # executed statement (scopes, unions and raw fragments as they run): it
+    # used to compile its own variant through the display cleanup, which
+    # rewrote ``,)`` inside raw fragments and left the unions out, and callers
+    # execute what it returns.
     cloned = deepcopy(self)
-    # Scopes must run BEFORE get_grammar() — the grammar snapshots
-    # _wheres/_updates at construction, so the real execution paths
-    # (to_sql/to_qmark) order it this way too. Reversed, the debug
-    # output would omit soft-delete/tenant scope clauses.
-    cloned.run_scopes()
-    grammar = cloned.get_grammar()
-    sql = grammar.compile(cloned._action, qmark=True).to_sql()
-    bindings = list(grammar._bindings)
+    sql = cloned.to_qmark()
+    bindings = list(cloned._bindings)
     if pretty:
         # Swap '?' placeholders for %s for psycopg-style display
         sql = sql.replace("'?'", "%s")
@@ -205,44 +202,83 @@ def _qb_to_qmark(self):
         self
     """
 
-    self.run_scopes()
-    grammar = self.get_grammar()
-    # ``to_qmark()``, not ``to_sql()``: the display cleanup rewrites every
-    # ``,)`` in the statement to ``)`` — inside the caller's raw fragments
-    # too, so the EXECUTED form of ``where_raw("code = 'a,)b'")`` compared
-    # against ``'a)b'`` and ``regexp_replace(name, '[(,)]', '')`` ran with a
-    # different character class. A qmark statement holds no such artefact
-    # of its own (its values are placeholders).
-    sql = grammar.compile(self._action, qmark=True).to_qmark()
-
-    self._bindings = grammar._bindings
-
-    if self._unions:
-        sql = self._append_unions_sql(sql, qmark=True)
+    sql, self._bindings = self._compile_statement(qmark=True)
 
     self.reset()
 
     return sql
 
 
-def _qb_append_unions_sql(self, base_sql, qmark=False):
-    """Append UNION / UNION ALL clauses by compiling each union builder
-    and concatenating its SQL + bindings to the base statement.
+def _render(compiled, qmark: bool) -> str:
+    # ``to_qmark()`` for the executed form: it keeps the caller's quoted text
+    # byte for byte, where the display form (``to_sql()``) drops ``,)``.
+    return compiled.to_qmark() if qmark else compiled.to_sql()
+
+
+def _has_window(builder) -> bool:
+    """Whether ``builder`` carries ORDER BY, LIMIT or OFFSET of its own."""
+    return bool(builder._order_by) or any(
+        value is not False and value is not None
+        for value in (builder._limit, builder._offset)
+    )
+
+
+def _qb_compile_statement(self, qmark: bool = False):
+    """Compile the statement: ``(sql, bindings)``. Scopes run first.
+
+    A union compiles as ``<arm> UNION <arm> ... ORDER BY .. LIMIT .. OFFSET
+    .. <lock>``: the builder's own order, window and lock apply to the whole
+    union, after the last arm. Appending ``UNION (...)`` to the fully
+    compiled base statement put them between the arms, which no database
+    accepts (``first()`` / ``exists()`` on a union failed). An arm with its
+    own order, window or unions is read through a derived table, the one
+    form every dialect takes.
     """
-    parts = [base_sql]
-    for child, all_flag in self._unions:
-        cloned = deepcopy(child)
-        cloned.run_scopes()
-        child_grammar = cloned.get_grammar()
-        compiled = child_grammar.compile(cloned._action, qmark=qmark)
-        # The executed form keeps the caller's raw fragments byte for byte
-        # (see ``_qb_to_qmark``).
-        child_sql = compiled.to_qmark() if qmark else compiled.to_sql()
-        kw = "UNION ALL" if all_flag else "UNION"
-        parts.append(f"{kw} ({child_sql})")
-        if qmark:
-            self._bindings = tuple(self._bindings) + tuple(child_grammar._bindings)
-    return " ".join(parts)
+    self.run_scopes()
+    if not self._unions:
+        grammar = self.get_grammar()
+        return _render(grammar.compile(self._action, qmark=qmark), qmark), (
+            grammar._bindings
+        )
+
+    tail_state = {
+        "_order_by": (),
+        "_limit": False,
+        "_offset": False,
+        "lock": False,
+    }
+    saved = {name: getattr(self, name) for name in tail_state}
+    for name, value in tail_state.items():
+        setattr(self, name, value)
+    try:
+        arm_grammar = self.get_grammar()
+        parts = [_render(arm_grammar.compile(self._action, qmark=qmark), qmark)]
+    finally:
+        for name, value in saved.items():
+            setattr(self, name, value)
+    bindings = list(arm_grammar._bindings)
+
+    for index, (child, all_flag) in enumerate(self._unions, start=1):
+        child = deepcopy(child)
+        derived = _has_window(child) or bool(child._unions)
+        child_sql, child_bindings = child._compile_statement(qmark=qmark)
+        if derived:
+            child_sql = f"SELECT * FROM ({child_sql}) AS cara_union_{index}"
+        parts.append(f"{'UNION ALL' if all_flag else 'UNION'} {child_sql}")
+        bindings.extend(child_bindings)
+
+    tail_grammar = self.get_grammar()
+    tail = " ".join(
+        (
+            tail_grammar.process_order_by(),
+            tail_grammar.process_limit(),
+            tail_grammar.process_offset(),
+            tail_grammar.process_locks(),
+        )
+    )
+    parts.append(_clean_statement(tail, display=not qmark))
+    bindings.extend(tail_grammar._bindings)
+    return " ".join(part for part in parts if part), tuple(bindings)
 
 
 def _qb_new(self):
@@ -258,6 +294,10 @@ def _qb_new(self):
         connection=self.connection,
         connection_driver=self._connection_driver,
         model=self._model,
+        # The model's local scopes: a group callback
+        # (``where(lambda q: q.latest_first())``) reached for them on a
+        # builder that had none and raised AttributeError.
+        scopes=self._scopes,
         database_manager=self._db_manager,
     )
 
@@ -368,13 +408,33 @@ def _qb_when(self, conditional, callback, otherwise=None) -> Self:
 
     value = conditional() if callable(conditional) else conditional
     chosen = callback if value else otherwise
-    if chosen is not None:
-        sig = inspect.signature(chosen)
-        if len(sig.parameters) >= 2:
-            chosen(self, value)
-        else:
-            chosen(self)
+    _apply_branch(self, chosen, value)
     return self
+
+
+def _apply_branch(builder, chosen, value) -> None:
+    """Call a ``when()`` / ``unless()`` branch, forwarding the value only
+    when the callback has a REQUIRED second positional parameter.
+
+    Counting every parameter overwrote a defaulted one:
+    ``when(flag, lambda q, s=status: q.where("status", s))`` compiled
+    ``status IS True`` instead of ``status = 'active'``.
+    """
+    if chosen is None:
+        return
+    positional = (
+        inspect.Parameter.POSITIONAL_ONLY,
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+    )
+    required = [
+        parameter
+        for parameter in inspect.signature(chosen).parameters.values()
+        if parameter.kind in positional and parameter.default is inspect.Parameter.empty
+    ]
+    if len(required) >= 2:
+        chosen(builder, value)
+    else:
+        chosen(builder)
 
 
 def _qb_unless(self, conditional, callback, otherwise=None) -> Self:
@@ -393,12 +453,7 @@ def _qb_unless(self, conditional, callback, otherwise=None) -> Self:
 
     value = conditional() if callable(conditional) else conditional
     chosen = callback if not value else otherwise
-    if chosen is not None:
-        sig = inspect.signature(chosen)
-        if len(sig.parameters) >= 2:
-            chosen(self, value)
-        else:
-            chosen(self)
+    _apply_branch(self, chosen, value)
     return self
 
 
@@ -434,7 +489,9 @@ def _qb_exists(self):
     """
     saved_columns = self._columns
     saved_limit = self._limit
-    self._columns = (SelectExpression("1", raw=True),)
+    if not self._unions:
+        # A union's arms must select alike: only the LIMIT is set there.
+        self._columns = (SelectExpression("1", raw=True),)
     self._limit = 1
     try:
         sql = self.to_qmark()
@@ -479,28 +536,25 @@ def _qb_new_from_builder(self, from_builder=None):
         connection=self.connection,
         connection_driver=self._connection_driver,
         model=from_builder._model,
+        scopes=from_builder._scopes,
+        schema=from_builder._schema,
+        dry=from_builder.dry,
         database_manager=self._db_manager,
     )
 
     if self._table:
         builder.table(self._table.name)
 
-    builder._columns = tuple(deepcopy(from_builder._columns))
-    builder._creates = deepcopy(from_builder._creates)
+    # The whole query, from the one field list ``reset()`` clears: copied
+    # field by field, the clone lost the row lock, its modifiers and the
+    # unions, so ``lock_for_update().chunk_by_id(...)`` read every page
+    # unlocked.
+    for name in _empty_query_state():
+        setattr(builder, name, deepcopy(getattr(from_builder, name)))
     builder._sql = ""
     builder._bindings = tuple(deepcopy(from_builder._bindings))
-    builder._updates = tuple(deepcopy(from_builder._updates))
-    builder._wheres = tuple(deepcopy(from_builder._wheres))
-    builder._order_by = tuple(deepcopy(from_builder._order_by))
-    builder._group_by = tuple(deepcopy(from_builder._group_by))
-    builder._joins = tuple(deepcopy(from_builder._joins))
-    builder._having = tuple(deepcopy(from_builder._having))
     builder._macros = deepcopy(from_builder._macros)
-    builder._aggregates = tuple(deepcopy(from_builder._aggregates))
     builder._global_scopes = deepcopy(from_builder._global_scopes)
-    builder._limit = from_builder._limit
-    builder._offset = from_builder._offset
-    builder._distinct = from_builder._distinct
     builder._eager_relation = deepcopy(from_builder._eager_relation)
 
     return builder
@@ -563,9 +617,9 @@ def _qb_value(self, column: str):
     result = self.select(column).first()
     if result is None:
         return None
-    if isinstance(result, dict):
-        return result.get(column)
-    return getattr(result, column, None)
+    # A row exposes the unqualified name: ``value("product.id")`` read
+    # ``product.id`` off the row and answered None.
+    return _record_key(result, column)
 
 
 def _qb_pluck(self, column: str, key_by: str | None = None):
@@ -596,19 +650,11 @@ def _qb_pluck(self, column: str, key_by: str | None = None):
     if not results:
         return Collection()
 
+    # Rows are read by the unqualified names (``pluck("product.id")``
+    # answered None for every row, and keyed every row onto None).
     if key_by:
-        plucked = {}
-        for item in results:
-            if isinstance(item, dict):
-                plucked[item.get(key_by)] = item.get(column)
-            else:
-                plucked[getattr(item, key_by, None)] = getattr(item, column, None)
-        return Collection(plucked)
+        return Collection(
+            {_record_key(item, key_by): _record_key(item, column) for item in results}
+        )
 
-    values = []
-    for item in results:
-        if isinstance(item, dict):
-            values.append(item.get(column))
-        else:
-            values.append(getattr(item, column, None))
-    return Collection(values)
+    return Collection([_record_key(item, column) for item in results])

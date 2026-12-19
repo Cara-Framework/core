@@ -428,6 +428,21 @@ class Cache:
         """
         return self.driver(driver_name).increment(key, amount, ttl)
 
+    def stamp(
+        self,
+        key: str,
+        amount: int,
+        ttl: int,
+        driver_name: str | None = None,
+    ) -> int:
+        """Advance the version stamp at ``key`` by ``amount`` (0 reads it).
+
+        Unlike a counter, a missing stamp never restarts at 0: it is seeded
+        above every value it held before, so an expired or evicted stamp can
+        never re-name a stale entry. See ``CacheContract.stamp``.
+        """
+        return self.driver(driver_name).stamp(key, amount, ttl)
+
     def throttle(
         self,
         key: str,

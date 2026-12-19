@@ -22,6 +22,7 @@ import pytest
 
 from cara.commands.core.DevResetCommand import DevResetCommand
 from cara.decorators import get_registered_commands
+from cara.support import Process
 
 _MODULE = importlib.import_module("cara.commands.core.DevResetCommand")
 
@@ -62,6 +63,14 @@ class _RecordingReset(DevResetCommand):
 
     def queue_names(self) -> set[str]:
         return {"alpha", "beta"}
+
+    # Never run (the steps above are recorded instead); their presence is
+    # what lets --kill-workers and --dlx through the up-front refusal.
+    def worker_stop_process(self) -> Process:
+        return Process.command(["true"])
+
+    def topology_rebuild_process(self) -> Process:
+        return Process.command(["true"])
 
     def _truncate(self) -> None:
         self.steps.append("truncate")

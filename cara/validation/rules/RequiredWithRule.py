@@ -25,8 +25,8 @@ class RequiredWithRule(BaseRule):
         if not raw:
             return True
         others = [p.strip() for p in raw.split(",")]
-        data = params.get("_data", {})
-        if not any(_is_present(data.get(o)) for o in others):
+        sent = [_is_present(self.referenced(params, "required_with", o)) for o in others]
+        if not any(sent):
             return True
         return _is_present(value)
 

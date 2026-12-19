@@ -400,13 +400,24 @@ class SchemaApplyCommand(CommandBase):
         resume still matches) instead of reading as a moved schema (cycle 3,
         2026-11-14)."""
         builds = {
-            op.key for op in reviewed if not op.transactional and op.key not in applied
+            op.key: op
+            for op in reviewed
+            if not op.transactional and op.key not in applied
         }
         out = []
         for op in derived:
             base = op.key.removesuffix(_REBUILD_SUFFIX)
             if op.kind == _REBUILD_KIND and base != op.key and base in builds:
-                op = replace(op, key=base)
+                # Recorded as the build it finishes, with that build's reverse:
+                # the REINDEX's own "nothing to undo" left the index it creates
+                # with no DROP for schema:rollback to replay.
+                build = builds[base]
+                op = replace(
+                    op,
+                    key=base,
+                    reverse_sql=build.reverse_sql,
+                    restores_data=build.restores_data,
+                )
             out.append(op)
         return out
 

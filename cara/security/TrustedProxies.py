@@ -150,6 +150,39 @@ def peer_is_trusted_proxy(scope: object) -> bool:
     return is_trusted_proxy(client[0] if client else None)
 
 
+def scope_client_ip(scope: object) -> str | None:
+    """The client address of an ASGI connection ``scope``, or ``None``.
+
+    The ONE resolver for a connection that has no ``Request`` (a WebSocket
+    handshake): the throttle keys its bucket on it and the connection log
+    prints it. ``scope["client"]`` is the immediate peer; behind the edge
+    proxy that is the proxy, the same address for every client. When the
+    peer is a trusted proxy, ``X-Forwarded-For`` is walked right to left
+    to the first hop that is not one. Otherwise the peer IS the client: a
+    caller who can write the header but is not behind a trusted proxy must
+    not choose its own address.
+    """
+    if not isinstance(scope, dict):
+        return None
+    client = scope.get("client") or (None, None)
+    peer_ip = client[0] if client and client[0] else ""
+
+    if peer_ip and is_trusted_proxy(peer_ip):
+        # EVERY ``X-Forwarded-For`` line, in order, as the one list RFC 9110
+        # §5.3 says repeated lines are. A proxy that adds its own line
+        # (HAProxy ``option forwardfor``) leaves the client's line FIRST;
+        # reading only that one let the client name its own address.
+        forwarded = ",".join(
+            value.decode("latin-1", errors="replace")
+            for key, value in scope.get("headers", [])
+            if key == b"x-forwarded-for"
+        )
+        for candidate in (hop.strip() for hop in reversed(forwarded.split(","))):
+            if candidate and not is_trusted_proxy(candidate):
+                return candidate
+    return peer_ip or None
+
+
 def _raw_config() -> object:
     """Read the config key late, so a test or a reload is never stale.
 
@@ -198,6 +231,7 @@ __all__ = [
     "is_trusted_proxy",
     "parse_networks",
     "peer_is_trusted_proxy",
+    "scope_client_ip",
     "trusted_proxy_networks",
     "trusts_every_peer",
 ]

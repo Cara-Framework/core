@@ -16,10 +16,13 @@ dead-letter for a dotted queue.
 
 The declaration helpers implement the one protocol every reconcile needs —
 declare the queue with the arguments the driver expects, and when the broker
-refuses with a 406 (an existing queue whose arguments differ), replace it only
-after proving it is empty and unused. A queue holding messages or consumers is
+refuses with a 406 (an existing queue whose arguments differ), replace it
+through :func:`delete_drained_queue`, the one deletion door: a fresh inspect
+immediately before a plain delete. A queue holding messages or consumers is
 never deleted; the caller gets a :class:`~cara.exceptions.QueueException`
-naming what blocked it.
+naming what blocked it. The broker does not make that inspect and delete
+atomic: what keeps the queue idle between them is the deploy's own boundary,
+``deploy.sh`` stopping every application process before ``queue:topology``.
 """
 
 from __future__ import annotations
@@ -48,6 +51,7 @@ __all__ = [
     "QueueState",
     "close_quietly",
     "declare_dead_letter_topology",
+    "delete_drained_queue",
     "ensure_exact_queue",
     "format_queue_states",
     "inspect_queue",
@@ -122,6 +126,56 @@ def inspect_queue(connection: Any, queue_name: str) -> QueueState | None:
     )
 
 
+def delete_drained_queue(connection: Any, queue_name: str, *, purpose: str) -> bool:
+    """Delete ``queue_name`` if it holds no work; ``False`` when it is absent.
+
+    The one deletion door of topology work. RabbitMQ refuses ``if_unused`` /
+    ``if_empty`` on a quorum queue (540 NOT_IMPLEMENTED, which closes the
+    connection) and every canonical queue and the dead-letter queue are
+    quorum, so the delete is plain. A fresh passive inspect on its own channel
+    immediately before it refuses a queue holding a message or a consumer.
+    The broker does not make inspect-then-delete atomic; what keeps the queue
+    idle between the two is the deploy's own boundary:
+    ``infrastructure/production/scripts/deploy.sh`` stops every application
+    process (worker pools, API, scheduler, queue relays and hooks) before it
+    runs ``craft queue:topology``.
+
+    ``purpose`` completes the operator sentence ("retire", "replace
+    incompatible"). Any broker closure, of the channel or of the connection,
+    reaches the caller as a :class:`~cara.exceptions.QueueException` naming
+    the queue, chained to the pika error.
+    """
+    amqp = _require_pika()
+    try:
+        state = inspect_queue(connection, queue_name)
+        if state is None:
+            return False
+        if state.is_active:
+            raise QueueException(
+                f"Refusing to {purpose} queue {queue_name!r} while it holds work: "
+                f"{format_queue_states([state])}"
+            )
+        delete_channel = connection.channel()
+        try:
+            delete_channel.queue_delete(queue=queue_name)
+        finally:
+            close_quietly(delete_channel)
+    except (
+        amqp.exceptions.AMQPChannelError,
+        amqp.exceptions.AMQPConnectionError,
+    ) as exc:
+        closed = (
+            "channel"
+            if isinstance(exc, amqp.exceptions.AMQPChannelError)
+            else "connection"
+        )
+        raise QueueException(
+            f"Broker closed the topology {closed} while trying to {purpose} "
+            f"queue {queue_name!r}: {exc}"
+        ) from exc
+    return True
+
+
 def ensure_exact_queue(
     connection: Any,
     queue_name: str,
@@ -130,12 +184,13 @@ def ensure_exact_queue(
     """Declare ``queue_name`` with exactly ``arguments``, replacing only if safe.
 
     The broker answers a declaration that disagrees with an existing queue's
-    arguments with a 406 and closes the channel. That queue is replaced only
-    when it is provably empty and unconsumed; otherwise this raises rather than
-    discard queued work.
+    arguments with a 406 and closes the channel. That queue is then replaced
+    through :func:`delete_drained_queue`, whose fresh inspect immediately
+    before a plain delete refuses a queue holding work rather than discard
+    it; the deploy's boundary (``deploy.sh`` stops every application process
+    before ``queue:topology``) keeps the queue idle between the two.
     """
     amqp = _require_pika()
-    state = inspect_queue(connection, queue_name)
     declare_channel = connection.channel()
     try:
         declare_channel.queue_declare(
@@ -147,29 +202,10 @@ def ensure_exact_queue(
     except amqp.exceptions.ChannelClosedByBroker as exc:
         if exc.reply_code != 406:
             raise
-        if state is not None and state.is_active:
-            raise QueueException(
-                "Refusing to replace an incompatible active queue: "
-                f"{format_queue_states([state])}"
-            ) from exc
     finally:
         close_quietly(declare_channel)
 
-    if state is not None:
-        delete_channel = connection.channel()
-        try:
-            delete_channel.queue_delete(
-                queue=queue_name,
-                if_unused=True,
-                if_empty=True,
-            )
-        except amqp.exceptions.ChannelClosedByBroker as exc:
-            raise QueueException(
-                f"Broker refused safe replacement of queue {queue_name!r}: "
-                f"{exc.reply_text}"
-            ) from exc
-        finally:
-            close_quietly(delete_channel)
+    delete_drained_queue(connection, queue_name, purpose="replace incompatible")
 
     create_channel = connection.channel()
     try:

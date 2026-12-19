@@ -35,6 +35,7 @@ from cara.exceptions import (
 from ..connections.ConnectionFactory import ConnectionFactory
 from ..connections.PostgresConnection import PostgresConnection
 from ..connections.SQLiteConnection import SQLiteConnection
+from ..Isolation import Isolation
 from ..query import QueryBuilder
 from ..schema import Schema
 
@@ -213,8 +214,14 @@ class ConnectionResolver:
 
     # === Transaction Management - Single Responsibility ===
 
-    def begin_transaction(self, connection_name):
+    def begin_transaction(self, connection_name, isolation: Isolation | None = None):
         """Start (or NEST) a transaction — pinned to the current execution context.
+
+        ``isolation`` is the level the OUTERMOST transaction is opened at
+        (set before its first statement); anything but an ``Isolation`` is
+        refused here, before a connection is touched. Nested, the block is a
+        savepoint and reads as its transaction reads. None: the plain
+        ``begin()`` every connection has always received.
 
         If a transaction is ALREADY active on this connection in the current
         context, reuse that SAME connection so ``.begin()`` opens a SAVEPOINT
@@ -231,15 +238,26 @@ class ConnectionResolver:
         The connection instance is stored in the per-context registry so
         sibling threads / async tasks can't observe or commit it.
         """
+        if isolation is not None and not isinstance(isolation, Isolation):
+            raise InvalidArgumentException(
+                f"Not a transaction isolation level: {isolation!r} "
+                "(pass a cara.eloquent.Isolation)"
+            )
         registry = _get_registry()
         existing = registry.get(connection_name)
         if existing is not None:
             # Nested transaction in the same context → SAVEPOINT on the
             # connection that ``transaction_level`` (and commit/rollback)
-            # already track. Do NOT open a second connection.
+            # already track. Do NOT open a second connection. The level
+            # belongs to the outermost transaction: a savepoint reads as it.
             existing.begin()
             return existing
-        connection = self._create_connection_instance(connection_name).begin()
+        connection = self._create_connection_instance(connection_name)
+        connection = (
+            connection.begin()
+            if isolation is None
+            else connection.begin(isolation=isolation)
+        )
         registry[connection_name] = connection
         return connection
 
@@ -414,8 +432,11 @@ class ConnectionResolver:
             )
 
     @contextmanager
-    def transaction(self, connection_name):
+    def transaction(self, connection_name, isolation: Isolation | None = None):
         """Context manager for transaction handling - Single responsibility.
+
+        ``isolation``: the level the outermost transaction is opened at
+        (``begin_transaction``).
 
         Catches ``BaseException`` (not just ``Exception``) so that
         ``KeyboardInterrupt``, ``SystemExit``, and
@@ -425,7 +446,7 @@ class ConnectionResolver:
         a psycopg2 connection per interrupted call and silently
         committing on the next code path that touched the pool.
         """
-        self.begin_transaction(connection_name)
+        self.begin_transaction(connection_name, isolation=isolation)
         try:
             yield self
         except BaseException:

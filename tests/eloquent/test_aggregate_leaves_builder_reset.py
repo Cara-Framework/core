@@ -52,27 +52,12 @@ def test_ungrouped_aggregate_drops_the_select_columns(driver):
     assert builder.select("id", "name").where("active", 1).count() == 3
 
     assert recorder.queries == [
-        'SELECT COUNT(*) AS m_count_result FROM "users" WHERE "users"."active" = \'?\''
+        'SELECT COUNT(*) AS "m_count_result" FROM "users" WHERE "users"."active" = \'?\''
     ]
 
 
-def test_grouped_aggregate_keeps_its_group_columns():
-    builder, recorder = _builder("postgres")
-
-    builder.select("team_id").group_by("team_id").sum("score")
-
-    assert recorder.queries == [
-        'SELECT "users"."team_id", SUM("users"."score") AS m_sum_result '
-        'FROM "users" GROUP BY "users"."team_id"'
-    ]
-
-
-def test_distinct_aggregate_keeps_its_columns():
-    builder, recorder = _builder("postgres")
-
-    builder.select("team_id").distinct().count()
-
-    assert recorder.queries[0].startswith('SELECT DISTINCT "users"."team_id", COUNT(*)')
+# A grouped or DISTINCT aggregate is executed, not recorded:
+# test_aggregate_over_a_distinct_or_grouped_selection.py.
 
 
 def test_count_leaves_no_order_by_on_the_builder():

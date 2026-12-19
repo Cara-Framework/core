@@ -43,10 +43,10 @@ class MakeEventCommand(CommandBase):
             event_info = self._prepare_event_info(name)
         except InvalidArgumentException as e:
             self.error(f"❌ {e}")
-            return
+            return 1
 
         if self._check_existing_file(event_info):
-            return
+            return 1
 
         if self.option("dry"):
             self._show_dry_run(event_info)
@@ -56,6 +56,7 @@ class MakeEventCommand(CommandBase):
             self._generate_event(event_info)
         except Exception as e:
             self.error(f"❌ Failed to generate event: {e}")
+            return 1
 
     def _prepare_event_info(self, name: str) -> dict:
         """Prepare event information."""

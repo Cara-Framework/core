@@ -34,7 +34,13 @@ async def test_a_dead_connection_on_the_fallback_is_warned_not_raised(caplog):
     with caplog.at_level(logging.WARNING, logger="cara.http.response"):
         await response._handle_error(RuntimeError("encoder failed"), send)
 
-    warnings = [r for r in caplog.records if r.name == "cara.http.response"]
+    # The original error is logged at ERROR by _handle_error itself (see
+    # test_send_failure_logs_the_original_error.py); this pins the warning.
+    warnings = [
+        r
+        for r in caplog.records
+        if r.name == "cara.http.response" and r.levelno == logging.WARNING
+    ]
     assert len(warnings) == 1
     assert warnings[0].levelno == logging.WARNING
     assert "ConnectionResetError" in warnings[0].getMessage()
@@ -57,6 +63,10 @@ async def test_a_fallback_that_reaches_the_client_logs_nothing(caplog):
     with caplog.at_level(logging.WARNING, logger="cara.http.response"):
         await response._handle_error(RuntimeError("encoder failed"), send)
 
-    assert [r for r in caplog.records if r.name == "cara.http.response"] == []
+    assert [
+        r
+        for r in caplog.records
+        if r.name == "cara.http.response" and r.levelno == logging.WARNING
+    ] == []
     assert sent[0]["status"] == 500
     assert sent[-1]["body"] == b"Internal Server Error"

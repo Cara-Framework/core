@@ -11,10 +11,11 @@ from cara.validation.rules.BaseRule import BaseRule
 
 class Ipv6Rule(BaseRule):
     def validate(self, field: str, value: Any, params: dict[str, Any]) -> bool:
-        if value is None:
+        # Strings only, and no scope id (``fe80::1%eth0``); see ``IpRule``.
+        if not isinstance(value, str) or "%" in value:
             return False
         try:
-            ipaddress.IPv6Address(str(value))
+            ipaddress.IPv6Address(value)
             return True
         except ValueError:
             return False

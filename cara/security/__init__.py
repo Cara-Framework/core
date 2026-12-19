@@ -9,6 +9,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     ),
     "LOOPBACK_HOSTNAMES": (".OutboundUrl", "LOOPBACK_HOSTNAMES"),
     "LOOPBACK_NETWORKS": (".TrustedProxies", "LOOPBACK_NETWORKS"),
+    "OutboundUrlLookupFailed": (".OutboundUrlLookupFailed", "OutboundUrlLookupFailed"),
     "PII_KEYS": (".PrivateIdentity", "PII_KEYS"),
     "PinnedHTTPSConnection": (".PinnedHTTPSConnection", "PinnedHTTPSConnection"),
     "REDACTED": (".PrivateIdentity", "REDACTED"),
@@ -40,14 +41,20 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     ),
     "require_signing_keyring": (".SigningKeys", "require_signing_keyring"),
     "resolve_outbound_url": (".OutboundUrl", "resolve_outbound_url"),
+    "scope_client_ip": (".TrustedProxies", "scope_client_ip"),
     "trusted_proxy_networks": (".TrustedProxies", "trusted_proxy_networks"),
     "trusts_every_peer": (".TrustedProxies", "trusts_every_peer"),
+    "unreadable_host_allowlist_tokens": (
+        ".OutboundUrl",
+        "unreadable_host_allowlist_tokens",
+    ),
 }
 
 __all__ = [
     "DNS_RESOLUTION_TIMEOUT_SECONDS",
     "LOOPBACK_HOSTNAMES",
     "LOOPBACK_NETWORKS",
+    "OutboundUrlLookupFailed",
     "PII_KEYS",
     "PinnedHTTPSConnection",
     "REDACTED",
@@ -73,8 +80,10 @@ __all__ = [
     "require_independent_signing_key",
     "require_signing_keyring",
     "resolve_outbound_url",
+    "scope_client_ip",
     "trusted_proxy_networks",
     "trusts_every_peer",
+    "unreadable_host_allowlist_tokens",
 ]
 
 _install_lazy_exports(__name__, _LAZY_EXPORTS)

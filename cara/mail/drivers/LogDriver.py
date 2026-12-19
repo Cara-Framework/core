@@ -7,11 +7,27 @@ useful for development and testing.
 
 from __future__ import annotations
 
+from email.utils import getaddresses
 from typing import Any
 
 from cara.facades import Log
 from cara.mail.contracts import MailContract
 from cara.support import email_mask
+
+
+def _masked_addresses(raw: Any) -> str:
+    """Every address in ``raw`` (one string or a list) masked, comma-joined.
+
+    ``Mailable.to_dict`` hands ``to`` over as a LIST, so each entry is
+    parsed (``"Name <a@b>"`` included) and masked on its own; anything
+    that is not an address reads ``***``.
+    """
+    if not raw:
+        return ""
+    entries = [raw] if isinstance(raw, str) else [str(item) for item in raw]
+    return ", ".join(
+        email_mask(address) or "***" for _name, address in getaddresses(entries)
+    )
 
 
 class LogDriver(MailContract):
@@ -44,13 +60,8 @@ class LogDriver(MailContract):
         # Log email details — redact recipient addresses and truncate
         # body content so PII and full message text never land in log
         # aggregation, even in dev/test environments.
-        to_raw = mailable_data.get("to")
-        to_masked = email_mask(to_raw) if isinstance(to_raw, str) else str(to_raw)
-        from_masked = (
-            email_mask(from_address)
-            if isinstance(from_address, str)
-            else str(from_address)
-        )
+        to_masked = _masked_addresses(mailable_data.get("to"))
+        from_masked = _masked_addresses(from_address)
         content_preview = (mailable_data.get("text") or mailable_data.get("html") or "")[
             :80
         ]

@@ -79,33 +79,47 @@ class _SchemaColumnDiff:
         # rejected outright — a 500 that left the customer unable to cancel
         # while metering kept running. Direction matters, exactly as it does
         # for text: a live column WIDER than declared is lenient and fine.
+        #
+        # A decimal has TWO widths, and each is compared on its own: the scale
+        # (decimals kept) and the integer digits (precision - scale, the
+        # largest value it holds). Total precision alone hid the second: a
+        # model moved from decimal(12,4) to decimal(12,2) allows 10 integer
+        # digits while the live numeric(12,4) holds 8 — equal precision, wider
+        # live scale, and every write of 1e8 or more overflowed under a green
+        # gate.
         params = declared.get("params") or {}
         if model_cat == "numeric" and db_cat == "numeric":
             declared_precision = params.get("precision")
             declared_scale = params.get("scale")
             live_precision = live.get("numeric_precision")
             live_scale = live.get("numeric_scale")
+            widths = (
+                f"model={declared['type']}({declared_precision},{declared_scale}), "
+                f"db={live['data_type']}({live_precision},{live_scale})"
+            )
             if (
                 declared_scale is not None
                 and live_scale is not None
                 and int(live_scale) < int(declared_scale)
             ):
                 issues.append(
-                    f"column '{name}' is NARROWER than declared: model="
-                    f"{declared['type']}({declared_precision},{declared_scale}), "
-                    f"db={live['data_type']}({live_precision},{live_scale}) — "
+                    f"column '{name}' is NARROWER than declared: {widths} — "
                     "writes are silently rounded to the live scale"
                 )
-            elif (
+            if (
                 declared_precision is not None
+                and declared_scale is not None
                 and live_precision is not None
-                and int(live_precision) < int(declared_precision)
+                and live_scale is not None
+                and int(live_precision) - int(live_scale)
+                < int(declared_precision) - int(declared_scale)
             ):
                 issues.append(
-                    f"column '{name}' is NARROWER than declared: model="
-                    f"{declared['type']}({declared_precision},{declared_scale}), "
-                    f"db={live['data_type']}({live_precision},{live_scale}) — "
-                    "oversized values are being rejected"
+                    f"column '{name}' is NARROWER than declared: {widths} — the "
+                    f"live column holds {int(live_precision) - int(live_scale)} "
+                    "integer digits, the model allows "
+                    f"{int(declared_precision) - int(declared_scale)}; larger "
+                    "values are being rejected"
                 )
 
         # NARROWER INTEGER CAPACITY — both sides land in the coarse "integer"

@@ -21,8 +21,9 @@ from cara.exceptions import ConfigurationException
 from cara.logging.CategoryFilter import CategoryFilter
 from cara.logging.contracts import LoggerContract
 from cara.logging.HttpColorizer import HttpColorizer
+from cara.support import escape_log_controls, format_log_message
 
-from .ChannelConfigurator import ChannelConfigurator
+from .ChannelConfigurator import ChannelConfigurator, resolve_log_level
 from .ContextualLogger import ContextualLogger
 
 
@@ -107,20 +108,24 @@ class Logger(LoggerContract):
         console = channels.get("console", {})
         if not isinstance(console, dict):
             raise ConfigurationException("logging.channels.console must be a dictionary")
-        level = console.get("LEVEL", "DEBUG")
-        if not isinstance(level, str) or not isinstance(
-            getattr(logging, level.upper(), None), int
-        ):
-            raise ConfigurationException("logging console LEVEL is invalid")
-        return level.upper()
+        # loguru's vocabulary (``resolve_log_level``), the one the provider
+        # validated and the sinks were added with: stdlib ``logging`` has no
+        # TRACE or SUCCESS, so reading it here failed every log line under a
+        # level the validator had accepted.
+        try:
+            name, _number = resolve_log_level(console.get("LEVEL", "DEBUG"))
+        except ValueError:
+            raise ConfigurationException("logging console LEVEL is invalid") from None
+        return name
 
     def _should_log_level(self, level: str) -> bool:
         """Check if a log level should be logged based on console configuration."""
-        console_level = self._get_console_log_level()
-        current_levelno = getattr(logging, level.upper(), None)
-        if not isinstance(current_levelno, int):
-            raise ValueError(f"Unknown log level: {level!r}")
-        return current_levelno >= getattr(logging, console_level)
+        _console_name, console_levelno = resolve_log_level(self._get_console_log_level())
+        try:
+            _name, current_levelno = resolve_log_level(level)
+        except ValueError:
+            raise ValueError(f"Unknown log level: {level!r}") from None
+        return current_levelno >= console_levelno
 
     # Class names that belong to the logging infrastructure itself and
     # should be skipped when walking up the call stack to find the real caller.
@@ -236,7 +241,10 @@ class Logger(LoggerContract):
 
         if exc_info is True:
             exc_type, exc_value, exc_tb = sys.exc_info()
-        elif isinstance(exc_info, Exception):
+        elif isinstance(exc_info, BaseException):
+            # BaseException, not Exception: APScheduler hands over whatever
+            # killed the job (CancelledError, SystemExit, KeyboardInterrupt)
+            # and its traceback must be written, not dropped.
             exc_type = type(exc_info)
             exc_value = exc_info
             exc_tb = exc_info.__traceback__
@@ -254,19 +262,15 @@ class Logger(LoggerContract):
     def _interpolate(message: str, args: tuple[Any, ...]) -> str:
         """Apply printf-style ``%`` interpolation to ``message`` with ``args``.
 
-        Mirrors ``LogFake._record`` (the test double that encodes the
-        intended contract): ``Log.error("failed: %s", exc)`` must render
-        ``failed: <exc>``, not the literal template. On a placeholder/arg
-        mismatch (or a message with no ``%`` placeholders), fall back to
-        appending the stringified args so diagnostic data is never lost
-        and a logging call can never raise.
+        One implementation with ``LogFake._record`` (``format_log_message``):
+        ``Log.error("failed: %s", exc)`` renders ``failed: <exc>``, the
+        control characters of every ARGUMENT ``%XX``-escaped so a value from a
+        request (a decoded path, an exception quoting it) can never forge a
+        second log line or drive the terminal. The template is left as is.
+        On a placeholder/arg mismatch the escaped args are appended, so
+        diagnostic data is never lost and a logging call can never raise.
         """
-        if not args:
-            return message
-        try:
-            return message % args
-        except TypeError, ValueError:
-            return f"{message} {' '.join(str(a) for a in args)}"
+        return format_log_message(message, args)
 
     def _log(
         self,
@@ -318,7 +322,9 @@ class Logger(LoggerContract):
             line = "0"
         else:
             module, line = self._get_caller_info()
-        request_id = self._get_request_id()
+        # The correlation id may be a client's ``X-Request-ID``: a value,
+        # escaped like the arguments and the context.
+        request_id = escape_log_controls(self._get_request_id())
         service = self._config.get("service_name", "")
 
         # Apply HTTP coloring if this is an HTTP request log
@@ -333,7 +339,11 @@ class Logger(LoggerContract):
         # Fold structured context into the line as ``[k=v]`` suffixes,
         # matching the bound-context child logger's format.
         if context:
-            _ctx_suffix = " ".join(f"[{k}={v}]" for k, v in context.items())
+            # Context values are data like the args: escaped the same way.
+            _ctx_suffix = " ".join(
+                f"[{escape_log_controls(str(k))}={escape_log_controls(str(v))}]"
+                for k, v in context.items()
+            )
             if _ctx_suffix:
                 formatted_message = f"{formatted_message} {_ctx_suffix}"
 

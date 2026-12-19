@@ -21,6 +21,7 @@ from cara.middleware.ws import Throttle
 from cara.rates import Limit, RateLimitDecision
 
 _ws_module = sys.modules["cara.middleware.ws.Throttle"]
+_trusted_proxies = sys.modules["cara.security.TrustedProxies"]
 
 _ALLOWED = RateLimitDecision(
     allowed=True, limit=5, period_seconds=60, remaining=4, retry_after=0, reset_after=12
@@ -71,8 +72,8 @@ def spent(monkeypatch) -> list[Limit]:
 @pytest.fixture
 def only_these_proxies_are_trusted(monkeypatch) -> None:
     monkeypatch.setattr(
-        _ws_module,
-        "_is_trusted_proxy",
+        _trusted_proxies,
+        "is_trusted_proxy",
         lambda address: address in {"127.0.0.1", "10.0.0.2"},
     )
 

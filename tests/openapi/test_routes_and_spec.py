@@ -161,6 +161,24 @@ class TestSpecAssembly:
         assert body["properties"]["meta"] == {"$ref": "#/components/schemas/_Meta"}
         assert spec["x-generation"]["routes_with_response_schema"] == 1
 
+    def test_a_null_data_action_documents_a_nullable_reference(self):
+        # A ``nullable`` beside a ``$ref`` is ignored in OpenAPI 3.0.
+        spec = _spec(
+            mapping={
+                "ThingController@index": ("RowResource", True),
+                "ThingController@show": ("RowResource", False),
+            },
+            null_actions={"ThingController@show"},
+        )
+        body = spec["paths"]["/api/things/{thing_id}"]["get"]["responses"]["200"][
+            "content"
+        ]["application/json"]["schema"]
+
+        assert body["properties"]["data"] == {
+            "allOf": [{"$ref": "#/components/schemas/RowResource"}],
+            "nullable": True,
+        }
+
     def test_an_unmapped_action_still_documents_the_envelope(self):
         spec = _spec()
         operation = spec["paths"]["/api/things/{thing_id}"]["get"]

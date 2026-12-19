@@ -199,7 +199,7 @@ class Collection:
         # be O(n): the old ``groupby(sorted(...))`` was O(n log n), resolved
         # each key twice, and raised TypeError on mixed keys (``None`` vs int).
         results = {}
-        for item in self._items:
+        for item in self._values():
             results.setdefault(grouper(item), []).append(item)
 
         return Collection(results)
@@ -225,6 +225,8 @@ class Collection:
     _check_is_callable = _CollectionFiltering._check_is_callable
     _make_comparison = _CollectionFiltering._make_comparison
 
+    _values = _CollectionProtocol._collection_values_of
+    _pairs = _CollectionProtocol._collection_pairs
     __iter__ = _CollectionProtocol._collection_iter
 
     def __eq__(self, other):

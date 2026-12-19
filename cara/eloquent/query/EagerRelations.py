@@ -18,11 +18,18 @@ class EagerRelations:
         self.relations = []
         self.nested_eagers = {}  # 🔧 For nested eager loading
         self.callback_eagers = {}  # 🔧 For callback-based eager loading
+        # Every spec exactly as given (strings, lists, dicts, nested): the
+        # loader normalizes these once. The fields above flatten a spec and
+        # lose its shape (a dict's nested list, which relation a dotted key's
+        # callback constrains), so they only record what was named.
+        self.specs = []
 
     def register(self, *relations) -> Self:
         """Register relations for eager loading (Laravel-style with *args)."""
         try:
             for relation in relations:
+                if relation is not None:
+                    self.specs.append(relation)
                 if isinstance(relation, str):
                     self.with_relation(relation)
                 elif isinstance(relation, (list, tuple)):
@@ -60,3 +67,7 @@ class EagerRelations:
     def get_relations(self):
         """Get all relations to load."""
         return self.relations.copy()
+
+    def get_specs(self) -> list:
+        """Every registered spec, as given."""
+        return list(self.specs)

@@ -18,6 +18,7 @@ from typing import get_type_hints as _get_type_hints
 
 import typer
 from rich import print as rprint
+from rich.markup import escape
 
 from cara.broadcasting import drained
 from cara.observability import MetricsBase
@@ -35,6 +36,9 @@ class CommandRunner:
         self.application = application
         self.instrument_commands = instrument_commands
         self.console_app = typer.Typer(help="Cara CLI")
+        #: Every command class this runner put on the CLI, by name (a later
+        #: registration of a name replaces the earlier one, as on the CLI).
+        self.registered_commands: dict[str, type[Any]] = {}
 
     def run(self):
         """Run the Typer application."""
@@ -71,6 +75,7 @@ class CommandRunner:
         # 5) Attach the built signature and register with Typer
         callback.__signature__ = inspect.Signature(parameters)
         self.console_app.command(name=name, help=help_text)(callback)
+        self.registered_commands[name] = cmd_cls
 
     def _split_handle_params(
         self, sig: inspect.Signature, handle_fn: Any = None
@@ -327,7 +332,9 @@ class CommandRunner:
             try:
                 inst = cmd_cls(self.application)
             except Exception as e:
-                rprint(f"[red]Failed to instantiate {cmd_cls.__name__}: {e}[/red]")
+                rprint(
+                    f"[red]Failed to instantiate {cmd_cls.__name__}: {escape(str(e))}[/red]"
+                )
                 traceback.print_exc()
                 raise typer.Exit(code=1)
 
@@ -357,7 +364,7 @@ class CommandRunner:
             except Exception as e:
                 _cmd_outcome = "failure"
                 traceback.print_exc()
-                rprint(f"[red]Error in {name}: {e}[/red]")
+                rprint(f"[red]Error in {name}: {escape(str(e))}[/red]")
                 if metrics is not None:
                     try:
                         metrics.command_invocations_total.labels(

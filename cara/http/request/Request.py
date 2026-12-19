@@ -116,6 +116,8 @@ class Request(MakesBodyParsing, MakesValidationHelpers, MakesRequestHelpers):
         self._query_params: dict[str, list[str]] | None = None
         self._form_params: dict[str, Any] | None = None
         self._json_data: dict[str, Any] | None = None
+        # The parsed JSON body passed the unstorable-text check (``_json_input``).
+        self._json_input_storable = False
         self._files: dict[str, UploadedFile] | None = None
         self._form_refused = False
         # What a form body that could not be PARSED raised (too many files, a
@@ -283,20 +285,22 @@ class Request(MakesBodyParsing, MakesValidationHelpers, MakesRequestHelpers):
         if any(_UNSTORABLE_TEXT.search(text) for text in _strings_in(payload)):
             raise BadRequestException(_UNSTORABLE_TEXT_MESSAGE)
 
-    async def json(self) -> dict[str, Any]:
-        """Parse and cache the JSON body, refusing unstorable text with a 400.
+    async def _json_input(self) -> Any:
+        """The JSON body as handler input, refusing unstorable text with a 400.
 
-        A refused body leaves no cached parse behind, so no later reader of
-        the request can pick up what the first one was refused.
+        The refusal belongs to input, not to the parse: ``json()`` is also
+        what a middleware peeks with (the as-of guard runs on every write),
+        and refusing there answered a provider's signed webhook delivery 400
+        before its raw-body door could take the bytes. Every input read of a
+        refused body refuses again — ``all()``, ``json_dict()`` and
+        ``json_object()`` alike — so no later reader binds what the first
+        was refused; only a body that passed is not walked twice.
         """
-        if self._json_data is None:
-            data = await super().json()
-            try:
-                self._refuse_unstorable_text(data)
-            except BadRequestException:
-                self._json_data = None
-                raise
-        return self._json_data
+        data = await self.json()
+        if not self._json_input_storable:
+            self._refuse_unstorable_text(data)
+            self._json_input_storable = True
+        return data
 
     async def _parse_multipart(self) -> None:
         """Parse a form body, refusing unstorable text in fields and filenames."""

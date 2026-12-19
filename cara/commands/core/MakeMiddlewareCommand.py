@@ -43,10 +43,10 @@ class MakeMiddlewareCommand(CommandBase):
             middleware_info = self._prepare_middleware_info(name)
         except InvalidArgumentException as e:
             self.error(f"❌ {e}")
-            return
+            return 1
 
         if self._check_existing_file(middleware_info):
-            return
+            return 1
 
         if self.option("dry"):
             self._show_dry_run(middleware_info)
@@ -56,6 +56,7 @@ class MakeMiddlewareCommand(CommandBase):
             self._generate_middleware(middleware_info)
         except Exception as e:
             self.error(f"❌ Failed to generate middleware: {e}")
+            return 1
 
     def _prepare_middleware_info(self, name: str) -> dict:
         """Prepare middleware information."""

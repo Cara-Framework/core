@@ -110,12 +110,26 @@ class LiveSchema:
     trigger_definitions: dict[str, dict[str, str]] | None = None
     declared_trigger_definitions: dict[str, dict[str, str]] | None = None
     function_definitions: dict[str, list[dict]] | None = None
+    #: The model's functions as the server spells them (``pg_get_functiondef``
+    #: of a ``pg_temp`` probe), keyed by the declared statement, flattened.
+    declared_function_definitions: dict[str, str] | None = None
     #: Triggers that exist but do not fire (``pg_trigger.tgenabled`` 'D' or
-    #: 'R'), per table: name -> (state, FOREIGN KEY it enforces, the table
-    #: that key constrains, ``pg_get_constraintdef``), the last three None
-    #: for a model trigger.
+    #: 'R'), per ROOT table of a partition tree and root trigger name:
+    #: name -> (((relation, trigger name on it, state), ...) for every copy
+    #: that is off — the table itself or one of its partitions —, FOREIGN KEY
+    #: it enforces, the table that key constrains, ``pg_get_constraintdef``),
+    #: the last three None for a model trigger.
     disabled_triggers: (
-        dict[str, dict[str, tuple[str, str | None, str | None, str | None]]] | None
+        dict[
+            str,
+            dict[
+                str,
+                tuple[
+                    tuple[tuple[str, str, str], ...], str | None, str | None, str | None
+                ],
+            ],
+        ]
+        | None
     ) = None
 
     partitioning: dict[str, dict] | None = None  # cara.schema.LivePartitions
@@ -140,6 +154,7 @@ class LiveSchema:
             ("trigger_definitions", {}),
             ("declared_trigger_definitions", {}),
             ("function_definitions", {}),
+            ("declared_function_definitions", {}),
             ("disabled_triggers", {}),
         ):
             if getattr(self, name) is None:

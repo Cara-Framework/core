@@ -305,15 +305,21 @@ class RedisBroadcaster(ConnectionManager, Broadcaster):
             channels = [channels]
         # Run all channels in parallel — most of the time is spent
         # awaiting Redis; serializing the publishes leaves throughput
-        # on the table.
-        await asyncio.gather(
+        # on the table. Every channel settles before a failure is raised, so
+        # one channel's failed publish never returns to the caller while the
+        # others are still on their way out.
+        outcomes = await asyncio.gather(
             *(
                 self._broadcast_one(
                     channel, event, data, except_socket_id=except_socket_id
                 )
                 for channel in channels
-            )
+            ),
+            return_exceptions=True,
         )
+        for outcome in outcomes:
+            if isinstance(outcome, BaseException):
+                raise outcome
 
     async def _broadcast_one(
         self,
@@ -380,13 +386,13 @@ class RedisBroadcaster(ConnectionManager, Broadcaster):
                 delivered,
                 category="cara.broadcasting",
             )
+        # A failed PUBLISH is the caller's to see. Redis is this frame's only
+        # route to every other node, and from a worker (no sockets) its only
+        # route at all: logged at DEBUG here it fell under the category floor,
+        # and a whole outage dropped every frame without a line. Raised only
+        # now, both legs settled, so same-node subscribers were still served.
         if isinstance(published, BaseException):
-            Log.debug(
-                "Redis publish failed for %s (local delivery is unaffected): %s",
-                label,
-                published,
-                category="cara.broadcasting",
-            )
+            raise published
 
     # ------------------------------------------------------------------
     # broadcast_to_user — cross-process via per-user Redis channel.

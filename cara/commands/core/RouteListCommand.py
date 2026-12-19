@@ -41,7 +41,7 @@ class RouteListCommand(CommandBase):
             routes = self._get_routes()
         except Exception as e:
             self.error(f"❌ Failed to retrieve routes: {e}")
-            return
+            return 1
 
         # Apply filter if provided
         if filter:

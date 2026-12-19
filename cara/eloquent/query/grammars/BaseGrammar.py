@@ -9,6 +9,44 @@ from . import _BaseGrammarClauses, _BaseGrammarCompilation, _BaseGrammarValues
 
 _MULTI_SPACE_RE = re.compile(r" +")
 
+# Quoted text of a statement: a string literal ('' doubled inside), an
+# escape string (E'..', backslash escapes), a quoted identifier ("" doubled
+# inside) and a dollar-quoted body ($tag$..$tag$, or $$..$$). The cleanup
+# below never touches these spans. The tag group always takes part (an empty
+# tag is the empty string), so the closing backreference matches $$ too.
+_QUOTED_RE = re.compile(
+    r"(?<![A-Za-z0-9_])[Ee]'(?:[^'\\]|\\.|'')*'"
+    r"|'(?:[^']|'')*'"
+    r'|"(?:[^"]|"")*"'
+    r"|\$((?:[A-Za-z_][A-Za-z0-9_]*)?)\$.*?\$\1\$",
+    re.S,
+)
+
+
+def _clean_statement(sql: str, *, display: bool) -> str:
+    """The compiled statement with the template's spacing tidied.
+
+    The clause templates leave runs of spaces where an empty slot sat; those
+    are collapsed, and the display form also drops ``,)``. Both rewrites are
+    applied OUTSIDE quoted text only: applied to the whole statement they
+    rewrote the caller's raw fragments too, so ``TRANSLATE(x, '._', '  ')``
+    ran as ``TRANSLATE(x, '._', ' ')`` (deleting every ``_``) and a dumped
+    ``'a,)b'`` became ``'a)b'``. Outside quotes a run of spaces means one.
+    """
+    parts = []
+    position = 0
+    for quoted in _QUOTED_RE.finditer(sql):
+        parts.append(_clean_code(sql[position : quoted.start()], display))
+        parts.append(quoted.group(0))
+        position = quoted.end()
+    parts.append(_clean_code(sql[position:], display))
+    return "".join(parts).strip()
+
+
+def _clean_code(code: str, display: bool) -> str:
+    code = _MULTI_SPACE_RE.sub(" ", code)
+    return code.replace(",)", ")") if display else code
+
 
 class BaseGrammar:
     """
@@ -21,6 +59,18 @@ class BaseGrammar:
     """
 
     table = "users"
+
+    # The joins ``QueryBuilder.join(clause=...)`` accepts, one map for every
+    # dialect. The per-dialect maps held keywords no database accepts
+    # (``OUTER JOIN``, ``LEFT INNER JOIN``), and SQLite's rewrote ``right`` to
+    # ``LEFT JOIN``, keeping the other side's rows.
+    join_keywords = {
+        "inner": "INNER JOIN",
+        "join": "INNER JOIN",
+        "left": "LEFT JOIN",
+        "right": "RIGHT JOIN",
+        "full": "FULL OUTER JOIN",
+    }
 
     __init__ = _BaseGrammarCompilation._grammar_initialize
     compile = _BaseGrammarCompilation._grammar_compile
@@ -63,11 +113,14 @@ class BaseGrammar:
         Dialect-neutral: both grammars carried a byte-identical override of
         this, so the shape lives here.
         """
-        return _MULTI_SPACE_RE.sub(" ", self._sql.strip().replace(",)", ")"))
+        return _clean_statement(self._sql, display=True)
 
     def to_qmark(self):
-        """Clean up and return the compiled SQL string (qmark variant)."""
-        return _MULTI_SPACE_RE.sub(" ", self._sql.strip())
+        """Clean up and return the compiled SQL string (qmark variant).
+
+        Quoted text, raw fragments' included, is returned byte for byte.
+        """
+        return _clean_statement(self._sql, display=False)
 
     process_columns = _BaseGrammarValues._grammar_process_columns
 

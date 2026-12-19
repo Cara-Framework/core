@@ -12,8 +12,10 @@ from cara.eloquent.expressions import (
     QueryExpression,
     SubSelectExpression,
 )
+from cara.exceptions import InvalidArgumentException
 
 from ._QueryRelations import _relation_exists, _require_model
+from .grammars.BaseGrammar import BaseGrammar
 
 _logger = logging.getLogger("cara.eloquent.query")
 QueryBuilder: type
@@ -304,11 +306,19 @@ def _qb_join(
         self
     """
     if inspect.isfunction(column1):
-        self._joins += (column1(JoinClause(table, clause=clause)),)
+        join = column1(JoinClause(table, clause=clause))
     elif isinstance(table, str):
-        self._joins += (JoinClause(table, clause=clause).on(column1, equality, column2),)
+        join = JoinClause(table, clause=clause).on(column1, equality, column2)
     else:
-        self._joins += (table,)
+        join = table
+    # Refused here, where the caller names it: an unknown clause used to fail
+    # with a ``KeyError`` only when the statement was compiled.
+    if join.clause not in BaseGrammar.join_keywords:
+        raise InvalidArgumentException(
+            f"Unknown join clause {join.clause!r}; expected one of "
+            f"{', '.join(BaseGrammar.join_keywords)}"
+        )
+    self._joins += (join,)
     return self
 
 

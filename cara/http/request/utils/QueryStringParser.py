@@ -111,6 +111,13 @@ class QueryStringParser:
         """
         Set a nested value in the result dictionary based on the key path.
 
+        Every segment after the first says what its PARENT holds, by one
+        rule at any depth: a numeric segment makes the parent a list, a named
+        one an object. ``filter[tags][0]`` puts ``tags`` in a list and
+        ``a[0][1]`` makes ``a[0]`` one; the old pair-at-a-time walk read
+        those later indexes as object keys (``{'0': 'a'}``), so the same
+        list was a list or a dict depending on its depth.
+
         Args:
             result: Target dictionary to set value in
             key: Key path (may contain bracket notation)
@@ -120,83 +127,58 @@ class QueryStringParser:
         Returns:
             The padding budget left after this key
         """
-        # Extract path parts using regex
         parts = self._parse_key_path(key)
         if not parts:
             return pad_budget
 
-        current = result
+        # A trailing ``[]`` (``None`` here): the value joins the list there.
+        steps: list[KeyPart | None] = list(parts[1:])
+        if key.endswith("[]"):
+            steps.append(None)
 
-        # Navigate through all parts except the last. Every step guards
-        # against a TYPE CONFLICT with an earlier key: a crafted query
-        # like ``?a=1&a[b]=2`` used to descend into the string "1" and
-        # blow up with an unhandled TypeError on assignment — a 500 on
-        # any endpoint. Conflicting structure is replaced (last key
-        # wins, PHP/Laravel semantics), never assigned into.
-        for part in parts[:-1]:
-            if not part.is_array_key:
-                current = self._descend(current, part.name)
-                continue
-
-            padding = self._padding_for(current.get(part.name), part.index)
-            if padding > pad_budget:
-                # Over budget: the index is an object key (_MAX_PAD_SLOTS).
-                current = self._descend(
-                    self._descend(current, part.name), str(part.index)
+        # Walk the path. Every step guards against a TYPE CONFLICT with an
+        # earlier key: a crafted query like ``?a=1&a[b]=2`` used to descend
+        # into the string "1" and blow up with an unhandled TypeError on
+        # assignment — a 500 on any endpoint. Conflicting structure is
+        # replaced (last key wins, PHP/Laravel semantics), never assigned
+        # into.
+        container: dict[str, Any] | list[Any] = result
+        slot: str | int | None = parts[0].name
+        for step in steps:
+            existing = self._child(container, slot)
+            if step is None:
+                child: dict[str, Any] | list[Any] = (
+                    existing if isinstance(existing, list) else []
                 )
-                continue
-
-            pad_budget -= padding
-            if not isinstance(current.get(part.name), list):
-                current[part.name] = []
-            items = current[part.name]
-            while len(items) <= part.index:
-                items.append({})
-
-            node = items[part.index]
-            if not isinstance(node, dict):
-                node = {}
-                items[part.index] = node
-            current = node
-
-        # Set the final value
-        last_part = parts[-1]
-        is_array = key.endswith("[]")
-
-        if last_part.is_array_key and not is_array:
-            padding = self._padding_for(current.get(last_part.name), last_part.index)
-            if padding > pad_budget:
-                # Over budget: the index is an object key (_MAX_PAD_SLOTS).
-                self._descend(current, last_part.name)[str(last_part.index)] = value
-                return pad_budget
-            pad_budget -= padding
-
-        if last_part.is_array_key or is_array:
-            # Final part is an array
-            if not isinstance(current.get(last_part.name), list):
-                current[last_part.name] = []
-
-            if is_array:
-                # Array notation without index (key[])
-                if isinstance(value, list):
-                    current[last_part.name].extend(value)
-                else:
-                    current[last_part.name].append(value)
-            else:
-                # Array notation with index (key[0])
-                while len(current[last_part.name]) <= last_part.index:
-                    current[last_part.name].append(None)
-                current[last_part.name][last_part.index] = value
-        else:
-            # Final part is a regular key
-            if (
-                last_part.name in current
-                and isinstance(current[last_part.name], dict)
-                and isinstance(value, dict)
+                next_slot: str | int | None = None
+            elif step.is_array_key and (
+                self._padding_for(existing, step.index) <= pad_budget
             ):
-                current[last_part.name].update(value)
+                pad_budget -= self._padding_for(existing, step.index)
+                child = existing if isinstance(existing, list) else []
+                next_slot = step.index
             else:
-                current[last_part.name] = value
+                # A named segment, or an index past the padding budget
+                # (_MAX_PAD_SLOTS), which is an object key.
+                child = existing if isinstance(existing, dict) else {}
+                next_slot = str(step.index) if step.is_array_key else step.name
+            self._place(container, slot, child, filler=dict)
+            container, slot = child, next_slot
+
+        if slot is None:
+            # Array notation without index (key[])
+            if isinstance(value, list):
+                container.extend(value)
+            else:
+                container.append(value)
+        elif (
+            isinstance(container, dict)
+            and isinstance(container.get(slot), dict)
+            and isinstance(value, dict)
+        ):
+            container[slot].update(value)
+        else:
+            self._place(container, slot, value, filler=None)
 
         return pad_budget
 
@@ -207,25 +189,43 @@ class QueryStringParser:
         return max(0, index - length)
 
     @staticmethod
-    def _descend(current: dict[str, Any], name: str) -> dict[str, Any]:
-        """Return the object node under ``name``, replacing a conflicting value."""
-        node = current.get(name)
-        if not isinstance(node, dict):
-            node = {}
-            current[name] = node
-        return node
+    def _child(container: dict[str, Any] | list[Any], slot: str | int) -> Any:
+        """Return what ``container`` holds at ``slot`` (None when nothing)."""
+        if isinstance(container, list):
+            return container[slot] if slot < len(container) else None
+        return container.get(slot)
 
-    def _parse_key_path(self, key: str) -> list:
+    @staticmethod
+    def _place(
+        container: dict[str, Any] | list[Any],
+        slot: str | int,
+        value: Any,
+        *,
+        filler: type[dict] | None,
+    ) -> None:
+        """Put ``value`` at ``slot``; a list is padded up to it first.
+
+        Padding on the way down is an empty object per gap (``tags[2][x]``),
+        at the end a ``None`` (``tags[2]=x``). The budget was charged when the
+        list was chosen.
         """
-        Parse a key path into structured parts.
+        if isinstance(container, list):
+            while len(container) <= slot:
+                container.append(filler() if filler is not None else None)
+        container[slot] = value
+
+    def _parse_key_path(self, key: str) -> list[KeyPart]:
+        """
+        Parse a key path into its segments, one ``KeyPart`` each.
 
         Args:
             key: Key path like 'foo[bar][0][baz]' or 'items[]'
 
         Returns:
-            List of KeyPart objects representing the path
+            The base name, then one part per later segment: a list position
+            (``is_array_key``) or an object key
         """
-        parts = []
+        parts: list[KeyPart] = []
 
         # Trailing array notation (key[]): strip it and parse the base
         # normally — treating the whole base as ONE part swallowed any
@@ -237,33 +237,34 @@ class QueryStringParser:
             if not key:
                 return parts
 
-        # finditer (not findall): findall collapses "no bracket group" to
-        # the same "" as literal empty brackets, which misparsed a bare
-        # trailing segment like ``users[0][name]`` into an ARRAY part —
-        # values landed wrapped in a stray list ({'name': ['John']}).
-        for match in re.finditer(r"([^\[\]]+)(?:\[([^\[\]]*)\])?", key):
-            name = match.group(1)
-            index_str = match.group(2)
-            if index_str is None:
-                # No brackets (regular key)
-                parts.append(KeyPart(name, is_array_key=False))
+        # A name, then a run of [segment] groups; every segment is read by
+        # the same rule wherever it stands. Text between groups
+        # (``a[0]b``) is a named segment, as is anything after a stray
+        # bracket.
+        for match in re.finditer(r"\[([^\[\]]*)\]|([^\[\]]+)", key):
+            segment, bare = match.group(1), match.group(2)
+            if bare is not None:
+                parts.append(KeyPart(bare, is_array_key=False))
+            elif not parts:
+                # A key that opens with a bracket names its base inside it.
+                if segment:
+                    parts.append(KeyPart(segment, is_array_key=False))
+            elif segment == "":
+                # Empty brackets mid-path: the list's first position.
+                parts.append(KeyPart(segment, is_array_key=True, index=0))
             elif (
-                index_str.isascii()
-                and index_str.isdigit()
-                and len(index_str) <= _MAX_INDEX_DIGITS
+                segment.isascii()
+                and segment.isdigit()
+                and len(segment) <= _MAX_INDEX_DIGITS
             ):
                 # Numeric index. ASCII only and length-capped: ``isdigit``
                 # also accepts digits ``int`` rejects (``a[²]``), and
                 # ``int`` refuses 4300+ digits — both raised ValueError
                 # before routing. A large index costs nothing here;
                 # padding is budgeted where it is allocated.
-                parts.append(KeyPart(name, is_array_key=True, index=int(index_str)))
-            elif index_str == "":
-                # Empty brackets (array notation)
-                parts.append(KeyPart(name, is_array_key=True, index=0))
+                parts.append(KeyPart(segment, is_array_key=True, index=int(segment)))
             else:
-                # Non-numeric index (treat as nested object key)
-                parts.append(KeyPart(name, is_array_key=False))
-                parts.append(KeyPart(index_str, is_array_key=False))
+                # Non-numeric segment: an object key
+                parts.append(KeyPart(segment, is_array_key=False))
 
         return parts

@@ -13,8 +13,7 @@ class SameRule(BaseRule):
         other = params.get("same")
         if not other:
             return False
-        data = params.get("_data", {})
-        return value == data.get(other)
+        return value == self.referenced(params, "same", other)
 
     def default_message(self, field: str, params: dict[str, Any]) -> str:
         attr = MessageFormatter.format_attribute_name(field)

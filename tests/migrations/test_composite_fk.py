@@ -25,6 +25,7 @@ from __future__ import annotations
 import pytest
 
 from cara.eloquent.migrations.MigrationGenerator import MigrationGenerator
+from cara.eloquent.migrations.ModelDeclarationRefused import ModelDeclarationRefused
 from cara.eloquent.schema.Blueprint import Blueprint
 from cara.eloquent.schema.platforms.PostgresPlatform import PostgresPlatform
 
@@ -134,9 +135,11 @@ def test_discoverer_registers_composite_fk_as_dependency(discoverer, tmp_path):
     )
 
 
-def test_discoverer_skips_malformed_composite_fk(discoverer, tmp_path):
+def test_discoverer_refuses_malformed_composite_fk(discoverer, tmp_path):
     """A composite local side with a mismatched ``references`` count is a
-    malformed declaration — it must be dropped, not emitted broken."""
+    malformed declaration — never emitted broken, and never dropped in
+    silence either (a dropped key no gate notices): discovery refuses it,
+    naming the model and the expression."""
     src = """
         from cara.eloquent.schema import Schema
 
@@ -154,9 +157,12 @@ def test_discoverer_skips_malformed_composite_fk(discoverer, tmp_path):
                     )
                 )
     """
-    model_path = write_model(tmp_path, "Bad.py", src)
-    info = discoverer._parse_model_file(model_path)
-    assert info["composite_foreign_keys"] == []
+    write_model(tmp_path, "Bad.py", src)
+    with pytest.raises(
+        ModelDeclarationRefused,
+        match=r"Bad: cannot read the foreign key field\.foreign\(\['a', 'b'\]\)",
+    ):
+        discoverer._scan_path_for_models(tmp_path)
 
 
 # --------------------------------------------------------------------------

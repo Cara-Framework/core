@@ -9,19 +9,51 @@ driver hands back its tuples and each row is one ``dict(zip(...))``, built in
 C: the same mapping (a later column of a repeated name wins, as it did there)
 in about a quarter of the time.
 
+A ``json`` / ``jsonb`` value is decoded as the driver decodes it, except that
+a JSON *string* comes back as ``JsonStringValue``: decoded, it is a Python
+``str`` like the JSON text ``JsonCast`` reads elsewhere, and only its type
+says it must not be parsed again.
+
 Imported only by ``PostgresConnection.set_cursor``: psycopg2 is an optional
 dependency of the framework.
 """
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from psycopg2.extensions import cursor as _Cursor
+from psycopg2.extensions import new_array_type, new_type, register_type
+
+from ..casts.JsonStringValue import JsonStringValue
+
+
+def _json_value(text: str | None, _cursor: Any) -> Any:
+    if text is None:
+        return None
+    value = json.loads(text)
+    return JsonStringValue(value) if isinstance(value, str) else value
+
+
+#: (type, array type) of ``json`` (OID 114, array 199) and ``jsonb`` (3802, 3807).
+_JSON = new_type((114,), "JSON", _json_value)
+_JSONB = new_type((3802,), "JSONB", _json_value)
+_JSON_TYPES = (
+    _JSON,
+    new_array_type((199,), "JSONARRAY", _JSON),
+    _JSONB,
+    new_array_type((3807,), "JSONBARRAY", _JSONB),
+)
 
 
 class PostgresRowCursor(_Cursor):
     """A psycopg2 cursor whose fetches return ``dict`` rows."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        for json_type in _JSON_TYPES:
+            register_type(json_type, self)
 
     def _names(self) -> list[str]:
         return [column.name for column in self.description]

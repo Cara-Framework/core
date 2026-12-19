@@ -20,6 +20,7 @@ from cara.exceptions import (
 from ..casts.DateTimeCast import DateTimeCast
 from ._QueryAggregation import _joins_with_or
 from ._QuerySafety import ORDER_BY_COLUMN_RE as _ORDER_BY_COLUMN_RE
+from ._QuerySafety import _record_key
 
 _logger = logging.getLogger("cara.eloquent.query")
 _PLAIN_COLUMN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -91,16 +92,54 @@ def _keyset_page(self, column: str, last_id: Any, chunk_size: int):
     return builder.order_by(column, "asc").limit(chunk_size).get()
 
 
-def _record_key(record: Any, column: str) -> Any:
-    """The key value of a result row, read by the unqualified column name.
+def _is_empty(rows) -> bool:
+    return not rows or (hasattr(rows, "is_empty") and rows.is_empty())
 
-    A row exposes ``id``, never ``item.id``: reading the qualified name
-    answered ``None`` and the walk stopped after its first chunk.
+
+def _row_count(rows) -> int:
+    return len(rows) if hasattr(rows, "__len__") else rows.count()
+
+
+def _offset_pages(self, chunk_size: int, fetch: Callable):
+    """The builder's rows, page by page: ``(page_builder, rows)``.
+
+    The one OFFSET pager of ``chunk``, ``lazy`` and ``cursor``. Pages run
+    INSIDE the caller's own window: ``limit(3).chunk(2, cb)`` hands over 3
+    rows, where ``chunk`` and ``lazy`` overwrote the caller's limit and
+    offset with the page's and walked the whole result.
     """
-    name = column.rsplit(".", 1)[-1]
-    if isinstance(record, dict):
-        return record.get(name)
-    return getattr(record, name, None)
+    base = 0 if self._offset is False or self._offset is None else self._offset
+    cap = None if self._limit is False or self._limit is None else self._limit
+    offset = 0
+    while cap is None or offset < cap:
+        size = chunk_size if cap is None else min(chunk_size, cap - offset)
+        builder = self.clone()
+        _ensure_stable_order(builder)
+        builder._limit = size
+        builder._offset = base + offset
+        rows = fetch(builder)
+        if _is_empty(rows):
+            return
+        yield builder, rows
+        offset += size
+        if _row_count(rows) < size:
+            return
+
+
+def _last_key(method: str, rows, column: str):
+    """The keyset cursor after ``rows``: the last row's ``column`` value.
+
+    A row without it cannot advance the walk. Ending there answered "every
+    chunk processed" after the first chunk (``select("name").chunk_by_id``
+    over 10,000 rows saw 100), so it is refused instead.
+    """
+    value = _record_key(rows[-1], column)
+    if value is None:
+        raise QueryException(
+            f"{method}: a row has no {column!r} value to page past; select the "
+            f"key column (and page on a non-null key)."
+        )
+    return value
 
 
 def _qb_chunk(self, chunk_size: int, callback: Callable):
@@ -127,27 +166,9 @@ def _qb_chunk(self, chunk_size: int, callback: Callable):
     order (see ``_ensure_stable_order``). Use ``chunk_by_id`` when the
     callback changes the rows it filters on.
     """
-    page = 1
-    while True:
-        offset = (page - 1) * chunk_size
-        builder = self.clone()
-        _ensure_stable_order(builder)
-        results = builder.limit(chunk_size).offset(offset).get()
-
-        if not results or (hasattr(results, "is_empty") and results.is_empty()):
-            break
-
-        result = callback(results)
-
-        if result is False:
+    for _page, results in _offset_pages(self, chunk_size, lambda page: page.get()):
+        if callback(results) is False:
             return False
-
-        count = len(results) if hasattr(results, "__len__") else results.count()
-        if count < chunk_size:
-            break
-
-        page += 1
-
     return True
 
 
@@ -446,6 +467,7 @@ def _qb_cursor(self, chunk_size: int = 1000):
         for receipt in Receipt.cursor(chunk_size=500):
             process_receipt(receipt)
     """
+
     # ROOT CAUSE: each chunk used to be a fresh ``QueryBuilder(model=...)``
     # with the wheres copied over field by field. The constructor reseeds the
     # global scopes from the model, so ``with_trashed()``, ``only_trashed()``
@@ -453,36 +475,16 @@ def _qb_cursor(self, chunk_size: int = 1000):
     # to ``deleted_at IS NOT NULL AND deleted_at IS NULL``: zero rows), and
     # the caller's own limit/offset were overwritten. A clone carries the
     # builder's exact state, and the pages run inside the caller's window.
-    base = 0 if self._offset is False else self._offset
-    cap = None if self._limit is False else self._limit
-    offset = 0
+    def fetch(page):
+        return page.new_connection().query(page.to_qmark(), page._bindings) or []
 
-    while cap is None or offset < cap:
-        size = chunk_size if cap is None else min(chunk_size, cap - offset)
-        chunk_builder = self.clone()
-        _ensure_stable_order(chunk_builder)
-        chunk_builder._limit = size
-        chunk_builder._offset = base + offset
-
-        chunk_result = (
-            chunk_builder.new_connection().query(
-                chunk_builder.to_qmark(), chunk_builder._bindings
-            )
-            or []
-        )
-        if not chunk_result:
-            break
-
+    for chunk_builder, chunk_result in _offset_pages(self, chunk_size, fetch):
         # chunk_builder hydrates so its eager loads apply. The whole chunk is
         # hydrated in ONE call: hydrating record by record ran every eager
         # relation once per ROW (a 1000-row chunk with two relations issued
         # 2000 queries instead of 2). ``collection=False`` keeps the rows
         # untagged for the strict lazy-load guard, as they always were.
         yield from chunk_builder.prepare_result(chunk_result, collection=False) or ()
-
-        offset += size
-        if len(chunk_result) < size:
-            break
 
 
 def _qb_union(self, query, all=False) -> Self:
@@ -520,23 +522,18 @@ def _qb_chunk_by_id(self, chunk_size: int, callback: Callable, column: str = "id
     while True:
         results = _keyset_page(self, column, last_id, chunk_size)
 
-        if not results or (hasattr(results, "is_empty") and results.is_empty()):
+        if _is_empty(results):
             break
+        # A full page continues the walk: its cursor is read (and a missing
+        # key refused) before the callback acts on the page.
+        full = _row_count(results) >= chunk_size
+        next_id = _last_key("chunk_by_id", results, column) if full else None
 
-        result = callback(results)
-        if result is False:
+        if callback(results) is False:
             return False
-
-        last_record = results[-1] if hasattr(results, "__getitem__") else None
-        if last_record is None:
+        if not full:
             break
-        last_id = _record_key(last_record, column)
-        if last_id is None:
-            break
-
-        count = len(results) if hasattr(results, "__len__") else results.count()
-        if count < chunk_size:
-            break
+        last_id = next_id
 
     return True
 
@@ -546,19 +543,8 @@ def _qb_lazy(self, chunk_size: int = 1000):
 
     Equivalent of Laravel's ``lazy()``. Memory-efficient streaming.
     """
-    page = 1
-    while True:
-        offset = (page - 1) * chunk_size
-        builder = self.clone()
-        _ensure_stable_order(builder)
-        results = builder.limit(chunk_size).offset(offset).get()
-        if not results or (hasattr(results, "is_empty") and results.is_empty()):
-            break
+    for _page, results in _offset_pages(self, chunk_size, lambda page: page.get()):
         yield from results
-        count = len(results) if hasattr(results, "__len__") else results.count()
-        if count < chunk_size:
-            break
-        page += 1
 
 
 def _qb_lazy_by_id(self, chunk_size: int = 1000, column: str = "id"):
@@ -570,16 +556,11 @@ def _qb_lazy_by_id(self, chunk_size: int = 1000, column: str = "id"):
     last_id = None
     while True:
         results = _keyset_page(self, column, last_id, chunk_size)
-        if not results or (hasattr(results, "is_empty") and results.is_empty()):
+        if _is_empty(results):
             break
-        count = 0
-        last_record = None
-        for record in results:
-            yield record
-            last_record = record
-            count += 1
-        if last_record is None:
+        full = _row_count(results) >= chunk_size
+        next_id = _last_key("lazy_by_id", results, column) if full else None
+        yield from results
+        if not full:
             break
-        last_id = _record_key(last_record, column)
-        if last_id is None or count < chunk_size:
-            break
+        last_id = next_id

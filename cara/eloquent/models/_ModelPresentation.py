@@ -293,15 +293,18 @@ def _model_serialize(self, exclude=None, include=None) -> dict[str, Any]:
     if exclude:
         data = {k: v for k, v in data.items() if k not in exclude}
 
-    # Apply __visible__ whitelist (if set, only these keys are exposed)
+    # Visibility is one rule for every key the array emits: a column, a loaded
+    # relation and an ``__appends__`` accessor (Laravel's ``toArray``). It used
+    # to run over the columns only, so a relation or accessor named in
+    # ``__hidden__`` was still emitted. Columns are filtered BEFORE their casts
+    # run: a decrypting cast never opens a hidden column.
     visible = getattr(self, "__visible__", [])
-    if visible:
-        data = {k: v for k, v in data.items() if k in visible}
-
-    # Apply hidden attributes
     hidden = getattr(self, "__hidden__", [])
-    for hidden_key in hidden:
-        data.pop(hidden_key, None)
+
+    def exposed(key: str) -> bool:
+        return (not visible or key in visible) and key not in hidden
+
+    data = {k: v for k, v in data.items() if exposed(k)}
 
     # Apply casts to all attributes that have them
     for key, value in data.items():
@@ -328,6 +331,8 @@ def _model_serialize(self, exclude=None, include=None) -> dict[str, Any]:
     # Add relationships - Laravel way: use serialize() for proper casting
     relations_dict = getattr(self, "_relations", {})
     for relation_name, relation_value in relations_dict.items():
+        if not exposed(relation_name):
+            continue
         if relation_value is None:
             data[relation_name] = None
         elif isinstance(relation_value, list):
@@ -344,6 +349,8 @@ def _model_serialize(self, exclude=None, include=None) -> dict[str, Any]:
     # Add appends (computed attributes)
     appends = getattr(self, "__appends__", [])
     for append_name in appends:
+        if not exposed(append_name):
+            continue
         with contextlib.suppress(AttributeError):
             data[append_name] = getattr(self, append_name)
 

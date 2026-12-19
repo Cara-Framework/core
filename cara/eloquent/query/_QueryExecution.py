@@ -1,4 +1,8 @@
-"""Query limits, writes and aggregate execution for ``QueryBuilder``."""
+"""Query limits, writes, ordering and grouping for ``QueryBuilder``.
+
+The scalar aggregates (``sum`` / ``count`` / ``max``) run in
+``_QueryAggregateRun``.
+"""
 
 from __future__ import annotations
 
@@ -171,7 +175,7 @@ def _qb_update(
         if not updates:
             if dry or self.dry:
                 return self
-            return model if loaded else 0
+            return model if loaded else _nothing_written(returning)
 
         # A sealed column binds to the row it lands on: the loaded row's
         # identity under the new values; a model query has only the patch.
@@ -193,8 +197,12 @@ def _qb_update(
                 else:
                     updates[key] = value
     elif not updates:
-        # Do not perform query if there are no updates
-        return self
+        # Nothing to write: a dry run shows the builder; a real one wrote no
+        # row and answers as such. Answering with the (truthy) builder made
+        # ``if DB.table(...).update(patch):`` read an empty patch as a write.
+        if dry or self.dry:
+            return self
+        return _nothing_written(returning)
 
     self._updates = (UpdateQueryExpression(updates),)
     self.set_action("update")
@@ -255,6 +263,12 @@ def _qb_update(
     # (``Model.where(...).update()``) answered with its throwaway instance,
     # truthy the same way, so its compare-and-sets always read as won.
     return result
+
+
+def _nothing_written(returning: tuple[str, ...]):
+    """What an update with no loaded instance answers when it wrote no row:
+    the matched count, or the (empty) written rows when it asked for them."""
+    return [] if returning else 0
 
 
 def _read_back_columns(model, updates: dict[str, Any]) -> tuple[str, ...]:
@@ -381,12 +395,28 @@ def _run_counter(self, column, value, verb: str, dry: bool):
 
     _refuse_unbounded_counter(self, verb)
     self.set_action("update")
-    if loaded:
-        self._returning = (column,)
+    if not loaded:
+        self.new_connection().query(self.to_qmark(), self._bindings)
+        return None
+    # The loaded model finishes like ``update()``: the counter and its
+    # ``updated_at`` read back in the same statement, filled onto the model,
+    # ``updated`` fired, the new values made original. It used to answer the
+    # new value and leave the model holding the old one (a later save wrote
+    # from the stale value) with ``updated`` never fired.
+    read_back = (column,)
+    if model.__timestamps__ and model.date_updated_at != column:
+        read_back += (model.date_updated_at,)
+    self._returning = read_back
     results = self.new_connection().query(self.to_qmark(), self._bindings)
-    if loaded and isinstance(results, list) and results:
-        return dict(results[0]).get(column)
-    return None
+    if not isinstance(results, list) or not results:
+        # The row is gone or out of scope: nothing was written, the model
+        # stays as it was read and no ``updated`` is announced.
+        return None
+    written = _returned_values(model, read_back, results)
+    model.fill(written)
+    self.observe_events(model, "updated")
+    model.fill_original(written)
+    return dict(results[0]).get(column)
 
 
 def _refuse_unbounded_counter(self, verb: str) -> None:
@@ -404,55 +434,6 @@ def _refuse_unbounded_counter(self, verb: str) -> None:
         "Use ``where_raw('1 = 1')`` to opt in explicitly, "
         "or call it on a loaded model instance."
     )
-
-
-def _qb_sum(self, column, dry=False):
-    """Get the sum of a column's values.
-
-    Returns:
-        The sum in the column's native type — a ``NUMERIC`` column
-        sums to ``Decimal`` — or ``None`` when the filter matches
-        zero rows (Postgres' ``SUM`` over an empty set returns
-        ``NULL``, which psycopg surfaces as Python ``None``).
-        Callers that want a numeric zero MUST coerce explicitly,
-        and money coerces to ``Decimal``, never ``float``:
-        ``qb.sum("amount") or Decimal("0")``.
-
-    Pre-fix the docstring read "or 0 if no results" — incorrect,
-    since every call site that didn't ``or 0`` would have hit a
-    ``TypeError`` on the empty-table path (``None * 1`` raises).
-    The aggregate ``COUNT`` does coerce to ``0`` on empty, but
-    ``SUM`` / ``AVG`` / ``MIN`` / ``MAX`` all surface ``None``
-    because the SQL semantics differ. The docstring then went on
-    to advertise ``float(qb.sum("amount") or 0)`` as canonical,
-    which is how the float hop in ``_run_aggregate`` survived
-    review — a recommended pattern that loses precision on the
-    very column type it was written for.
-    """
-    return self._run_aggregate("SUM", column, dry)
-
-
-def _qb_count(self, column=None, dry=False):
-    """Get the number of records matching the query.
-
-    Args:
-        column: Optional column to count (defaults to *).
-        dry: If True, return the builder instead of executing.
-
-    Returns:
-        int -- The count of matching records.
-    """
-    col = column or "*"
-    return self._run_aggregate("COUNT", col, dry)
-
-
-def _qb_max(self, column, dry=False):
-    """Get the maximum value of a column.
-
-    Returns:
-        The max value, or None if no results.
-    """
-    return self._run_aggregate("MAX", column, dry)
 
 
 def _qb_order_by(self, column, direction="ASC") -> Self:
@@ -550,74 +531,3 @@ def _qb_aggregate(self, aggregate, column, alias=None):
             alias=alias,
         ),
     )
-
-
-def _qb_run_aggregate(self, function, column, dry=False):
-    """Execute an aggregate function and return the scalar result.
-
-    Handles stripping ORDER BY (invalid in aggregate-only queries)
-    and cleaning up builder state afterward.
-
-    Returns:
-        The aggregate result in the driver's NATIVE type — a
-        Postgres ``NUMERIC`` column arrives as ``Decimal`` and
-        leaves as ``Decimal``. ``None`` when the filter matched
-        zero rows, except ``COUNT``, which is ``0`` on empty
-        because the SQL semantics differ.
-
-    Pre-fix this branch ran ``float(val)`` for ``AVG`` / ``SUM``
-    while ``MIN`` / ``MAX`` / ``COUNT`` on the very same line
-    returned the native value — so the same column answered in
-    two different types depending on which aggregate you asked
-    for. Worse, the float hop destroys money: at cara's own
-    ``NUMERIC(17,6)`` ceiling,
-    ``float(Decimal('99999999999.999999'))`` is
-    ``100000000000.0`` — a penny short of a hundred billion
-    rounded up to exactly a hundred billion, silently. Money is
-    ``Decimal`` end-to-end; the aggregate does not get to
-    downgrade it.
-    """
-    alias = f"m_{function.lower()}_result"
-    self.aggregate(function, f"{column} as {alias}")
-
-    if dry or self.dry:
-        return self
-
-    # ROOT CAUSE (two defects in the old save/restore):
-    # * Explicit select columns stayed beside the aggregate, so
-    #   ``select("id", "name").count()`` compiled ``SELECT id, name,
-    #   COUNT(*)``. SQLite answers it; PostgreSQL refuses it ("must appear
-    #   in the GROUP BY clause"). An ungrouped aggregate selects the
-    #   aggregate alone, like Laravel. A grouped or DISTINCT query keeps its
-    #   columns: there they define the groups being aggregated.
-    # * ``_order_by`` was put back in a ``finally`` — AFTER ``to_qmark()``
-    #   had reset the builder — so the caller's ORDER BY leaked into the
-    #   next query built on a reused builder, alone, without its wheres.
-    #   The state is restored only when compiling failed, i.e. when the
-    #   builder was never reset and still holds the rest of the query.
-    saved_order_by = self._order_by
-    saved_columns = self._columns
-    self._order_by = ()
-    if not self._group_by and not self._distinct:
-        self._columns = ()
-    try:
-        sql = self.to_qmark()
-    except BaseException:
-        self._order_by = saved_order_by
-        self._columns = saved_columns
-        raise
-    result = self.new_connection().query(sql, self._bindings, results=1)
-
-    if result is None:
-        return 0 if function == "COUNT" else None
-
-    if isinstance(result, dict):
-        val = result.get(alias)
-        if val is not None:
-            return val
-        return 0 if function == "COUNT" else None
-
-    prepared = list(result.values())
-    if not prepared:
-        return 0 if function == "COUNT" else None
-    return prepared[0]

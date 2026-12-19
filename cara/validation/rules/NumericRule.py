@@ -65,8 +65,15 @@ class NumericRule(BaseRule):
             # Reject ``inf``, ``-inf``, ``nan`` regardless of how they
             # were spelled in the source — Python's ``float`` keeps the
             # non-finite identity through arithmetic, so ``isfinite``
-            # is the canonical check.
-            return math.isfinite(value)
+            # is the canonical check. A JSON integer past float range
+            # (400 digits) gets the verdict its string spelling gets:
+            # ``float("1" + "0" * 400)`` is ``inf`` (not finite), while
+            # ``float(10**400)`` and ``isfinite(10**400)`` raise
+            # OverflowError, so the int goes through ``float`` here.
+            try:
+                return math.isfinite(float(value))
+            except OverflowError:
+                return False
 
         if isinstance(value, str):
             # Strict canonical shape — Python ``float()`` is

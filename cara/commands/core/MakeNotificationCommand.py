@@ -50,10 +50,10 @@ class MakeNotificationCommand(CommandBase):
             notification_info = self._prepare_notification_info(name, channels)
         except InvalidArgumentException as e:
             self.error(f"❌ {e}")
-            return
+            return 1
 
         if self._check_existing_file(notification_info):
-            return
+            return 1
 
         if self.option("dry"):
             self._show_dry_run(notification_info)
@@ -63,6 +63,7 @@ class MakeNotificationCommand(CommandBase):
             self._generate_notification(notification_info)
         except Exception as e:
             self.error(f"❌ Failed to generate notification: {e}")
+            return 1
 
     def _prepare_notification_info(self, name: str, channels: str | None = None) -> dict:
         """Prepare notification information."""

@@ -6,6 +6,8 @@ import ast
 import re
 from pathlib import Path
 
+from .ModelDeclarationRefused import ModelDeclarationRefused
+
 _UNRESOLVED = object()
 
 
@@ -342,12 +344,13 @@ def _model_discovery_parse_indexes_attribute(self, list_node: ast.List) -> list:
         # vanish: no DDL generated, nothing for schema:check to compare, and
         # every gate green over a database that lacks the object.
         if not isinstance(elt, ast.Dict):
-            raise RuntimeError(
+            raise ModelDeclarationRefused(
+                getattr(self, "_class_name", None),
                 f"__indexes__ element `{ast.unparse(elt)[:80]}` (line "
                 f"{getattr(elt, 'lineno', '?')}) is not a dict literal. The "
                 "model is parsed, never imported: write each entry as "
                 '{"name": ..., "up": ..., "down": ...}, interpolating only '
-                "module- or class-level string constants."
+                "module- or class-level string constants.",
             )
         entry: dict[str, str] = {}
         for key, value in zip(elt.keys, elt.values, strict=False):
@@ -365,14 +368,16 @@ def _model_discovery_parse_indexes_attribute(self, list_node: ast.List) -> list:
         # DDL, schema:check has nothing to compare, and the index simply
         # never exists while every gate stays green.
         if not up:
-            raise RuntimeError(
+            raise ModelDeclarationRefused(
+                getattr(self, "_class_name", None),
                 f"__indexes__ entry '{name}' has no resolvable 'up' SQL. "
                 "Interpolations must be module- or class-level string "
-                "constants — the model is parsed, never imported."
+                "constants — the model is parsed, never imported.",
             )
         if not name:
-            raise RuntimeError(
-                f"__indexes__ entry with SQL {up!r} has no resolvable 'name'."
+            raise ModelDeclarationRefused(
+                getattr(self, "_class_name", None),
+                f"__indexes__ entry with SQL {up!r} has no resolvable 'name'.",
             )
         down = entry.get("down") or f"DROP INDEX IF EXISTS {name}"
         indexes.append({"name": name, "up": up, "down": down})

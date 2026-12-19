@@ -193,6 +193,14 @@ async def test_the_publish_does_not_wait_for_a_wedged_local_socket() -> None:
 
 @pytest.mark.asyncio
 async def test_a_redis_failure_still_delivers_to_local_subscribers() -> None:
+    """...and still reaches the caller.
+
+    Redis is the only route a frame has to every other node (and the ONLY
+    route from a worker, which holds no sockets). A failed PUBLISH used to end
+    in a DEBUG line the category floor drops, so a whole outage of lost frames
+    left no trace at any level; it is raised once the local fan-out has run,
+    so the caller's own error handling sees it.
+    """
     node, _wire = _node()
 
     async def _publish_redis(_channel: str, _payload: str) -> None:
@@ -211,9 +219,35 @@ async def test_a_redis_failure_still_delivers_to_local_subscribers() -> None:
     await ConnectionManager.add_connection(node, "c", socket, user_id="7")
     await ConnectionManager.subscribe(node, "c", "orders")
     try:
-        await node.broadcast("orders", "order.updated", {"n": 0})
-        await node.broadcast_to_user("7", "note", {"n": 1})
+        with pytest.raises(ConnectionError, match="Redis went away"):
+            await node.broadcast("orders", "order.updated", {"n": 0})
+        with pytest.raises(ConnectionError, match="Redis went away"):
+            await node.broadcast_to_user("7", "note", {"n": 1})
 
         assert [frame["event"] for frame in socket.frames] == ["order.updated", "note"]
+    finally:
+        await node.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_one_failed_channel_does_not_cut_the_others_short() -> None:
+    """A multi-channel broadcast publishes every channel before it raises."""
+    node, _wire = _node()
+    published: list[str] = []
+
+    async def _publish_redis(channel: str, _payload: str) -> None:
+        if channel.endswith("orders"):
+            raise ConnectionError("Redis went away")
+        await asyncio.sleep(0.05)
+        published.append(channel)
+
+    node._publish_redis = _publish_redis  # type: ignore[method-assign]
+    try:
+        with pytest.raises(ConnectionError, match="Redis went away"):
+            await node.broadcast(["orders", "stock"], "order.updated", {"n": 0})
+
+        # The healthy channel's publish finished before the caller saw the
+        # failure: the broadcast is over when it raises, not half-way through.
+        assert [channel.rsplit(":", 1)[-1] for channel in published] == ["stock"]
     finally:
         await node.cleanup()

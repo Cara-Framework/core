@@ -155,7 +155,8 @@ def _qb_find(self, record_id: Any, column: str | None = None, query: bool = Fals
 
         column = self._model.get_primary_key()
 
-    if isinstance(record_id, (list, tuple)):
+    many = isinstance(record_id, (list, tuple))
+    if many:
         self.where_in(column, record_id)
     else:
         self.where(column, record_id)
@@ -163,7 +164,9 @@ def _qb_find(self, record_id: Any, column: str | None = None, query: bool = Fals
     if query:
         return self
 
-    return self.first()
+    # A list of ids answers every matching row, as ``Model.find([...])``
+    # does; ``first()`` here answered one row for the whole list.
+    return self.get() if many else self.first()
 
 
 def _qb_find_or(
@@ -293,11 +296,8 @@ def _qb_load_eagers_onto(self, hydrated_model) -> None:
     already holds: it used to re-SELECT its own row first, one wasted round
     trip per ``load()`` (and a trashed or out-of-scope instance loaded nothing).
     """
-    if not (
-        self._eager_relation.relations
-        or self._eager_relation.nested_eagers
-        or self._eager_relation.callback_eagers
-    ):
+    specs = self._eager_relation.get_specs()
+    if not specs:
         return
 
     # Normalize every registered eager spec — raw strings
@@ -313,15 +313,10 @@ def _qb_load_eagers_onto(self, hydrated_model) -> None:
     # next level. Laravel parity: eager-load `author.profile`
     # loads `author`, then eager-loads `profile` on that
     # related model in a second query.
-    normalized, callbacks = self._normalize_eager_specs(
-        self._eager_relation.get_relations()
-    )
-    # Merge any pre-registered callback_eagers (from
-    # register(dict) path) into callbacks map.
-    for rel_name, cb in getattr(self._eager_relation, "callback_eagers", {}).items():
-        head = rel_name.split(".")[0] if rel_name else rel_name
-        if head and callable(cb):
-            callbacks.setdefault(head, cb)
+    # The specs as registered: normalizing the flattened names lost a dict's
+    # nested list (``{"author": ["profile"]}`` loaded no profile) and put a
+    # dotted key's callback on its head relation.
+    normalized, callbacks = self._normalize_eager_specs(specs)
 
     for relation, nested in normalized.items():
         try:
@@ -394,9 +389,24 @@ def _qb_normalize_eager_specs(raw_list):
                     continue
                 head, _, tail = key.partition(".")
                 bucket = relations.setdefault(head, [])
-                if tail and tail not in bucket:
-                    bucket.append(tail)
-                if callable(value):
+                if tail:
+                    # The value belongs to the LAST relation of the path: it
+                    # travels down with the tail, one level per query.
+                    if callable(value):
+                        nested = [{tail: value}]
+                    else:
+                        subs = [value] if isinstance(value, str) else value
+                        if not isinstance(subs, (list, tuple, set)):
+                            subs = ()
+                        nested = [
+                            f"{tail}.{sub}"
+                            for sub in subs
+                            if isinstance(sub, str) and sub
+                        ] or [tail]
+                    for item in nested:
+                        if item not in bucket:
+                            bucket.append(item)
+                elif callable(value):
                     callbacks[head] = value
                 elif isinstance(value, (list, tuple, set)):
                     for sub in value:
