@@ -29,12 +29,6 @@ INFRASTRUCTURE = {
 #: is made once, in the open, instead of being discovered as a Redis
 #: connection error in CI.
 KNOWN_GAPS = {
-    # Distributed locks are the one part of the facade whose whole purpose is
-    # cross-process coordination; a single-process dict fake can model the
-    # happy path but not contention, and a lock that never blocks is a worse
-    # answer than no lock at all.
-    "lock",
-    "exact_lock",
     # Tag sets need their own index to invalidate by tag; nothing in either
     # product tags a cache entry yet.
     "tags",

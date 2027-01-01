@@ -17,7 +17,14 @@ import psycopg2.extras
 import pytest
 
 from cara.eloquent.DatabaseManager import DatabaseManager
-from cara.schema import LOCKING, SCHEMA_CHANGE_LOCK, Operation, plan_id
+from cara.schema import (
+    LOCKING,
+    SCHEMA_CHANGE_LOCK,
+    LiveSchema,
+    Operation,
+    plan,
+    plan_id,
+)
 
 _APPLY_MODULE = importlib.import_module("cara.commands.core.SchemaApplyCommand")
 
@@ -261,3 +268,65 @@ def test_a_trigger_that_keeps_a_row_null_does_not_stop_the_walk(monkeypatch, db,
     finally:
         db.statement(f'DROP TABLE "{table}"')
         db.statement(f"DROP FUNCTION {function}()")
+
+
+def _judged_fill(table, *, there):
+    """The fill of ``at`` as the planner derives it, on a table whose referee judges it."""
+    referee = (
+        f"CREATE CONSTRAINT TRIGGER referee AFTER UPDATE ON {table} DEFERRABLE "
+        "INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION event_referee('at')"
+    )
+    integer = {"data_type": "integer", "is_nullable": True, "max_length": None}
+    serial = {"data_type": "bigint", "is_nullable": False, "max_length": None}
+    operations, refusals, _ = plan(
+        [
+            {
+                "table": table,
+                "has_fields_method": True,
+                "fields": {
+                    "id": {"type": "big_increments", "params": {}},
+                    "seed": {"type": "integer", "params": {"nullable": True}},
+                    "at": {"type": "integer", "params": {"backfill_from": "seed"}},
+                },
+                "indexes": [],
+            }
+        ],
+        LiveSchema(
+            tables={
+                table: {"id": serial, "seed": integer}
+                | ({"at": integer} if there else {})
+            },
+            checks={},
+            indexes={},
+            constraint_indexes={},
+            constraints={},
+            relation_kinds={table: "BASE TABLE"},
+            trigger_definitions={table: {"referee": referee}},
+        ),
+    )
+    assert refusals == []
+    [fill] = [op for op in operations if op.kind == "backfill_column"]
+    return fill
+
+
+def test_a_judged_fill_stops_on_a_null_row_and_passes_once_there_is_none(
+    monkeypatch, db, table
+):
+    db.statement(f'INSERT INTO "{table}" VALUES (1, 7, 7, true), (2, 8, NULL, true)')
+    fill = _judged_fill(table, there=True)
+
+    assert _applier(monkeypatch, db, fill).handle() == 1
+    assert not [s for s in db.statements if s.startswith("UPDATE")]
+
+    db.statement(f'UPDATE "{table}" SET at = seed WHERE at IS NULL')
+    assert _applier(monkeypatch, db, fill).handle() == 0
+
+
+def test_a_judged_fill_of_a_column_still_to_come_asks_for_any_row(db, table):
+    db.statement(f'ALTER TABLE "{table}" DROP COLUMN at')
+    asked = _judged_fill(table, there=False).preflight_sql
+    assert asked == _judged_fill(table, there=True).preflight_sql
+
+    assert db.select(asked) == []
+    db.statement(f'INSERT INTO "{table}" VALUES (1, 7, true)')
+    assert len(db.select(asked)) == 1

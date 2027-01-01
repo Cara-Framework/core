@@ -51,25 +51,31 @@ class ControllerActionMapper:
         Signals, strongest first:
 
         * ``@resource(Name)`` / ``@resource(Name[])`` in the action docstring
-        * ``Resource.collection(...)``            -> (Resource, list)
-        * ``[Resource(x).to_dict() for x in rows]`` as the response's data
+        * the response's own data: ``response.paginated(X.collection(rows))``
+          or ``response.envelope([X(r).to_dict() for r in rows])``
                                                   -> (Resource, list)
+        * ``Resource.collection(...)`` elsewhere  -> (Resource, list)
         * a registered serialization helper call  -> its declared framing
         * ``Resource(x).to_array()/.to_dict()``   -> (Resource, single)
         * a bare ``Resource(x)`` construction
 
-        ``response.paginated(...)`` forces list framing. A comprehension's rows
+        The response's data comes before a collection found elsewhere because
+        an action may build a second one for its ``meta`` (how old the rows
+        are). ``response.paginated(...)`` forces list framing. A comprehension's rows
         that are only a PART of the data (``{"sent": [...], "refused": n}``)
         say nothing about the data's own shape, so they do not map the action.
         Nor does a resource that is one KEY's value of a dict literal
         (``{"operation": id, "approval": Resource(a).to_dict()}``): the data is
         the dict, not that resource (a ``**Resource(x).to_dict()`` spread is
-        the data's own shape and still maps it).
+        the data's own shape and still maps it). An action whose every response
+        answers such a dict maps nothing: a resource it builds is for something
+        else (the record a refusal shows).
         """
         declared = self._declared_resource(functions[0])
         if declared is not None:
             return declared
 
+        data_resource: str | None = None
         list_resource: str | None = None
         single_resource: str | None = None
         row_resource: str | None = None
@@ -86,13 +92,13 @@ class ControllerActionMapper:
                 # ``response.paginated(...)`` -> list envelope.
                 if isinstance(func, ast.Attribute) and func.attr == _PAGE_RESPONSE_METHOD:
                     paginated = True
-                # ``response.envelope([Resource(r).to_dict() for r in rows])``.
+                # The response's data is a list of one resource.
                 if (
                     isinstance(func, ast.Attribute)
                     and func.attr in _DATA_RESPONSE_METHODS
                     and (rendered := self._data_rows_resource(sub, fn)) is not None
                 ):
-                    list_resource = rendered
+                    data_resource = rendered
                 # A registered application serialization helper.
                 if isinstance(func, ast.Name) and func.id in self._helpers:
                     candidate = self._helpers[func.id]
@@ -113,6 +119,10 @@ class ControllerActionMapper:
                     elif id(sub) not in parts:
                         single_resource = func.id
 
+        if data_resource is not None:
+            return (data_resource, True)
+        if self._answers_only_literals(functions):
+            return None
         if list_resource is not None:
             return (list_resource, True)
         if helper_resource is not None:
@@ -122,6 +132,25 @@ class ControllerActionMapper:
         if row_resource is not None and paginated:
             return (row_resource, True)
         return None
+
+    @staticmethod
+    def _answers_only_literals(functions: _ACTION_FUNCTIONS) -> bool:
+        """Whether every response is a dict literal of keyed values, with no
+        spread and none rendered by a resource itself (``to_response``)."""
+        answers = []
+        for fn in functions:
+            for call in _walk(fn):
+                if not isinstance(call, ast.Call) or not isinstance(
+                    call.func, ast.Attribute
+                ):
+                    continue
+                if call.func.attr == "to_response":
+                    return False
+                if call.func.attr in _DATA_RESPONSE_METHODS:
+                    answers.append(call.args[0] if call.args else None)
+        return bool(answers) and all(
+            isinstance(data, ast.Dict) and None not in data.keys for data in answers
+        )
 
     def _dict_value_parts(self, fn: ast.AST) -> list[ast.Call]:
         """Every ``Resource(...)`` built as a keyed value of a dict literal."""
@@ -150,8 +179,9 @@ class ControllerActionMapper:
         ]
 
     def _data_rows_resource(self, call: ast.Call, fn: ast.AST) -> str | None:
-        """The row resource when a response's data IS a list comprehension of
-        one, written in place or through a local (``rows = [...]``)."""
+        """The row resource when a response's data IS a list of one, a
+        ``Resource.collection(...)`` or a list comprehension, written in place
+        or through a local (``rows = [...]``)."""
         data = call.args[0] if call.args else None
         if isinstance(data, ast.Name):
             data = next(
@@ -165,6 +195,14 @@ class ControllerActionMapper:
                 ),
                 None,
             )
+        if (
+            isinstance(data, ast.Call)
+            and isinstance(data.func, ast.Attribute)
+            and data.func.attr == "collection"
+            and isinstance(data.func.value, ast.Name)
+            and data.func.value.id in self._known
+        ):
+            return data.func.value.id
         if not isinstance(data, ast.ListComp):
             return None
         element = data.elt

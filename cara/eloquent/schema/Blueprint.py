@@ -345,14 +345,18 @@ class Blueprint:
             self.constraint_manager.add_primary_key(columns, name)
         return self
 
-    def partition_by_hash(self, column: str, partitions: int) -> Self:
+    def partition_by_hash(
+        self, column: str, partitions: int, storage: dict | None = None
+    ) -> Self:
         """Declare the table ``PARTITION BY HASH (column)`` into ``partitions``.
 
         Only valid on create. The platform builds every partition in the same
-        migration (``<table>_p<NN>``) and keys the table on ``(column, <serial
-        id>)``; see ``cara.eloquent.schema.HashPartitioning``.
+        migration (``<table>_p<NN>``), each with the ``storage`` parameters, and
+        keys the table on ``(column, <serial id>)``; see ``cara.eloquent.schema.HashPartitioning``.
         """
-        self.table.partitioning = HashPartitioning(key=column, partitions=partitions)
+        self.table.partitioning = HashPartitioning(
+            key=column, partitions=partitions, storage=storage or {}
+        )
         return self
 
     # === Foreign Keys - Delegation to ForeignKeyBuilder ===

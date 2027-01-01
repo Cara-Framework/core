@@ -10,6 +10,16 @@ the Postgres platform compiles it into ``PARTITION BY HASH`` plus one
 ``CREATE TABLE ... PARTITION OF`` per partition, and the schema gates compare
 the live table with :meth:`HashPartitioning.live_shape`.
 
+``"storage"`` holds the storage parameters of every partition, by Postgres' own
+names::
+
+    "storage": {"autovacuum_analyze_threshold": 10000}
+
+A partitioned parent takes none (Postgres refuses them there), so they are
+stated once here and written on each partition: ``WITH (...)`` in the statement
+that creates it, ``ALTER TABLE`` on a deployed one
+(``cara.schema.PartitionDrift.partition_storage``).
+
 Only HASH exists. A hash partitioning is total: every key value has a
 partition from the moment the table is created, so there is no "next
 partition" to create and no maintenance job. RANGE / LIST bring that job with
@@ -19,13 +29,17 @@ them, and arrive with the first model that needs them — not before.
 from __future__ import annotations
 
 import ast
-from dataclasses import dataclass
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 
 from cara.exceptions import PartitionDeclarationError
 
 #: Postgres caps nothing near this; the bound keeps a typo (6400) from
 #: creating thousands of relations.
 MAX_PARTITIONS = 1024
+
+_STORAGE_NAME_RE = re.compile(r"[a-z][a-z0-9_]*")
 
 
 @dataclass(frozen=True)
@@ -34,6 +48,8 @@ class HashPartitioning:
 
     key: str
     partitions: int
+    #: Storage parameter -> number, the same on every partition.
+    storage: Mapping[str, int | float] = field(default_factory=dict)
 
     method = "hash"
 
@@ -50,6 +66,17 @@ class HashPartitioning:
             raise PartitionDeclarationError(
                 f"hash partitions must be an int in 2..{MAX_PARTITIONS}, "
                 f"got {self.partitions!r}"
+            )
+        if not isinstance(self.storage, Mapping) or not all(
+            isinstance(name, str)
+            and _STORAGE_NAME_RE.fullmatch(name)
+            and isinstance(value, int | float)
+            and not isinstance(value, bool)
+            for name, value in self.storage.items()
+        ):
+            raise PartitionDeclarationError(
+                f"partition storage must map a storage parameter to a number, "
+                f"got {self.storage!r}"
             )
 
     # --- names and DDL -----------------------------------------------------
@@ -76,14 +103,27 @@ class HashPartitioning:
 
     def child_statements(self, table: str) -> list[str]:
         """``CREATE TABLE <child> PARTITION OF <table> <bound>``, in order."""
+        options = ", ".join(
+            f"{name} = {value}" for name, value in self.storage_options().items()
+        )
+        suffix = f" WITH ({options})" if options else ""
         return [
-            f'CREATE TABLE "{child}" PARTITION OF "{table}" {bound}'
+            f'CREATE TABLE "{child}" PARTITION OF "{table}" {bound}{suffix}'
             for child, bound in self.children(table).items()
         ]
 
+    def storage_options(self) -> dict[str, str]:
+        """One partition's storage parameters as ``pg_class.reloptions`` holds
+        them (values are text there), by name."""
+        return {name: str(value) for name, value in sorted(self.storage.items())}
+
     def blueprint_line(self) -> str:
         """The generated migration's Blueprint call."""
-        return f'table.partition_by_hash("{self.key}", {self.partitions})'
+        options = ", ".join(
+            f'"{name}": {value}' for name, value in self.storage_options().items()
+        )
+        storage = f", storage={{{options}}}" if options else ""
+        return f'table.partition_by_hash("{self.key}", {self.partitions}{storage})'
 
     # --- rules -------------------------------------------------------------
 
@@ -93,7 +133,13 @@ class HashPartitioning:
 
     def live_shape(self, table: str) -> dict:
         """What the live catalogue holds for a table built from this."""
-        return {"key": self.key_definition(), "children": self.children(table)}
+        children = self.children(table)
+        options = self.storage_options()
+        return {
+            "key": self.key_definition(),
+            "children": children,
+            "storage": {child: options for child in children} if options else {},
+        }
 
     def require_key_in(self, kind: str, name: str, columns) -> None:
         """A partitioned table's PRIMARY KEY / UNIQUE must contain the key."""
@@ -113,7 +159,7 @@ def partitioning_from_declaration(declaration) -> HashPartitioning | None:
         raise PartitionDeclarationError(
             f"__partition__ must be a dict literal, got {declaration!r}"
         )
-    unknown = set(declaration) - {"by", "key", "partitions"}
+    unknown = set(declaration) - {"by", "key", "partitions", "storage"}
     if unknown:
         raise PartitionDeclarationError(
             f"__partition__ has unknown keys {sorted(unknown)}"
@@ -126,7 +172,9 @@ def partitioning_from_declaration(declaration) -> HashPartitioning | None:
             f"needs yet)"
         )
     return HashPartitioning(
-        key=declaration.get("key"), partitions=declaration.get("partitions")
+        key=declaration.get("key"),
+        partitions=declaration.get("partitions"),
+        storage=declaration.get("storage", {}),
     )
 
 

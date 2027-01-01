@@ -24,6 +24,7 @@ import time
 from collections.abc import Callable, Iterable
 from typing import Any
 
+from cara.cache import CacheLock
 from cara.exceptions import CacheConfigurationException
 
 
@@ -150,6 +151,17 @@ class CacheFake:
             self._ttls.pop(key, None)
             return True
         return False
+
+    def lock(self, key: str, timeout: int = 86400, owner: str | None = None) -> CacheLock:
+        """``Cache.lock``: the real lock over this fake's own ``add`` and
+        ``forget_if``, so a guarded section is guarded in a test too."""
+        return CacheLock(self, key, timeout, owner)
+
+    def exact_lock(
+        self, key: str, timeout: int = 86400, owner: str | None = None
+    ) -> CacheLock:
+        """``Cache.exact_lock``: the same lock on a key taken as it stands."""
+        return CacheLock(self, key, timeout, owner, exact_key=True)
 
     def touch_if(self, key: str, expected_value: Any, ttl: int) -> bool:
         """Reset ``key``'s TTL only if it currently equals ``expected_value``.

@@ -217,9 +217,28 @@ def test_a_reverse_runs_under_its_lock_timeout_with_its_ledger_update(monkeypatc
     command, db, _ = _rollback(monkeypatch, rows)
 
     assert command.handle() == 0
-    assert [depth for depth, _ in db.calls] == [1, 1, 1, 1, 1, 1]
+    assert [depth for depth, _ in db.calls] == [1, 1, 1, 1, 1, 1, 1]
     assert db.calls[1][1].startswith("SET LOCAL lock_timeout")
     assert db.calls[2][1] == "SET LOCAL statement_timeout = 0"
-    assert db.calls[3][1].endswith("DROP NOT NULL")
-    assert db.calls[4][1].startswith(f"UPDATE {LEDGER_TABLE} SET status")
-    assert db.calls[5][1] == "COMMIT"
+    assert db.calls[3][1] == "SET LOCAL check_function_bodies = off"
+    assert db.calls[4][1].endswith("DROP NOT NULL")
+    assert db.calls[5][1].startswith(f"UPDATE {LEDGER_TABLE} SET status")
+    assert db.calls[6][1] == "COMMIT"
+
+
+def test_a_body_that_says_concurrently_is_still_reversed_in_a_transaction(monkeypatch):
+    """Read anywhere in the text, the word sent a function's reverse outside
+    the transaction that marks it reversed."""
+    rows = [
+        {
+            "operation_key": "ledger:f:definition",
+            "reverse_sql": "CREATE OR REPLACE FUNCTION public.f() RETURNS void AS "
+            "$$ -- never CREATE INDEX CONCURRENTLY here\n$$ LANGUAGE sql",
+            "restores_data": True,
+        }
+    ]
+    command, db, _ = _rollback(monkeypatch, rows)
+
+    assert command.handle() == 0
+    assert db.calls[-1][1] == "COMMIT"
+    assert {depth for depth, _ in db.calls} == {1}

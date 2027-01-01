@@ -34,8 +34,15 @@ import pytest
 
 from cara.eloquent.connections.PostgresConnection import PostgresConnection
 from cara.eloquent.schema.SchemaConnectionManager import SchemaConnectionManager
-from cara.schema import LiveSchema, changed_routines, disabled_triggers, introspect
-from cara.schema.NamedDdlBodies import _spell_function, function_shape, read_named_ddl
+from cara.schema import (
+    DeclaredFunction,
+    LiveSchema,
+    changed_routines,
+    disabled_triggers,
+    introspect,
+)
+from cara.schema.DeclaredRoutines import function_shape
+from cara.schema.NamedDdlProbe import _spell_function, read_named_ddl
 
 _GUARD_UP = (
     "CREATE OR REPLACE FUNCTION ledger_reject() RETURNS trigger "
@@ -177,12 +184,15 @@ def _purge_live(declared: str) -> LiveSchema:
                 {
                     "source": "BEGIN DELETE FROM ledger WHERE id = p_id; RETURN 1; END",
                     "language": "plpgsql",
+                    "arguments": "bigint",
                     "definition": _LIVE_PURGE,
                 }
             ]
         },
         declared_function_definitions={
-            " ".join(statement.split()): function_shape(declared)
+            " ".join(statement.split()): DeclaredFunction(
+                "ledger_purge", function_shape(declared), "bigint"
+            )
         },
     )
 
@@ -400,7 +410,7 @@ def test_every_migrated_function_reads_back_as_itself(scratch):
             spelled = _spell_function(connection, name, definition)
             if spelled is None:
                 unspelled.append(name)
-            elif function_shape(spelled) != function_shape(definition):
+            elif function_shape(spelled["definition"]) != function_shape(definition):
                 differing.append(name)
     finally:
         SchemaConnectionManager.release(connection)
@@ -431,14 +441,13 @@ def test_the_function_probe_spells_through_cara_s_own_connection(scratch, pooled
         SchemaConnectionManager.release(connection)
 
     assert spelled is not None
-    assert "SECURITY DEFINER" in spelled
+    assert "SECURITY DEFINER" in spelled["definition"]
+    assert spelled["arguments"] == "bigint"
     assert left["n"] == 0
     assert "could not spell" not in caplog.text
 
 
-def test_a_function_the_probe_cannot_build_is_said_to_be_compared_by_body(
-    scratch, caplog
-):
+def test_a_function_the_probe_cannot_build_says_so_and_why(scratch, caplog):
     _raw, schema = scratch
     connection = _connection(schema)
     refused = (
@@ -447,7 +456,9 @@ def test_a_function_the_probe_cannot_build_is_said_to_be_compared_by_body(
     )
     try:
         with caplog.at_level("WARNING", logger="cara.schema"):
-            assert _spell_function(connection, "ledger_purge", refused) is None
+            assert _spell_function(connection, "ledger_purge", refused) == {
+                "unbuildable": 'language "no_such_language" does not exist'
+            }
         # The refused CREATE did not leave the session in an aborted transaction.
         assert connection.query("SELECT 1 AS one") == [{"one": 1}]
     finally:

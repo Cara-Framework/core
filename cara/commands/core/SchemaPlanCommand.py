@@ -55,6 +55,7 @@ database it creates and drops.
 from __future__ import annotations
 
 import json
+import re
 import tempfile
 from pathlib import Path
 
@@ -159,11 +160,6 @@ class SchemaPlanCommand(CommandBase):
             return 0
 
         blocked: list[str] = []
-        backfilled = {
-            op.key.removesuffix(":backfill")
-            for op in operations
-            if op.kind == "backfill_column"
-        }
         by_safety: dict[str, list] = {ADDITIVE: [], LOCKING: [], DESTRUCTIVE: []}
         for operation in operations:
             by_safety.setdefault(operation.safety, []).append(operation)
@@ -180,7 +176,7 @@ class SchemaPlanCommand(CommandBase):
                 for note in operation.notes:
                     self.warning(f"      ! {note}")
                 if operation.preflight_sql and self._after_backfill(
-                    operation, backfilled
+                    operation, operations
                 ):
                     self.info("      … preflight runs at apply, after the backfill above")
                 elif operation.preflight_sql:
@@ -368,8 +364,9 @@ class SchemaPlanCommand(CommandBase):
         return 0
 
     @staticmethod
-    def _after_backfill(operation, backfilled: set[str]) -> bool:
-        """A NOT NULL step whose own backfill runs earlier in this plan.
+    def _after_backfill(operation, operations) -> bool:
+        """A step about a column whose fill runs earlier in this plan: the NOT
+        NULL of the same recipe, or the VALIDATE of a CHECK that reads it.
 
         Asked now, its preflight reads rows that backfill has not written yet.
         A recipe resumed after step 1 (the column added, the apply stopped by
@@ -377,11 +374,15 @@ class SchemaPlanCommand(CommandBase):
         fills, and the command refused to write the artifact that finishes
         it. ``schema:apply`` asks the same query in plan order — after the
         backfill, against the rows that are really there — and stops before
-        the ``SET NOT NULL`` if any survived.
+        the step if any survived.
         """
-        return (
-            operation.kind == "set_not_null"
-            and operation.key.removesuffix(":not_null") in backfilled
+        filled = [
+            re.escape(earlier.key.removesuffix(":backfill").rpartition(".")[2])
+            for earlier in operations[: operations.index(operation)]
+            if earlier.kind == "backfill_column" and earlier.table == operation.table
+        ]
+        return bool(filled) and bool(
+            re.search(rf"\b(?:{'|'.join(filled)})\b", operation.preflight_sql or "")
         )
 
     @staticmethod
@@ -460,7 +461,11 @@ class SchemaPlanCommand(CommandBase):
         # Same for indexes: one whose definition changed under an unchanged
         # name is reshaped (``cara.schema.IndexDrift``).
         live = normalize_declared_indexes(
-            live_schema, live, declared_indexes_by_table(models), schema_name
+            live_schema,
+            live,
+            declared_indexes_by_table(models),
+            schema_name,
+            probe_reshapes(models, live),
         )
         self._owed_backfills = self._read_owed_backfills()
         return plan(models, live, self._owed_backfills)

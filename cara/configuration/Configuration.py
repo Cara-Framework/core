@@ -48,6 +48,12 @@ class Configuration:
             cls._instance = instance
             return instance
 
+    @classmethod
+    def is_loaded(cls) -> bool:
+        """Whether this process holds a configuration (``config`` raises
+        before that)."""
+        return cls._instance is not None
+
     def load(self):
         """
         At boot, load all configuration modules under the directory returned by

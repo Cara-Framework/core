@@ -1,11 +1,37 @@
 """Mixin for models that generate prefixed public IDs (e.g., PROD_01J5K...).
 
 Models declare their prefix via ``__public_id_prefix__`` class attribute.
+
+:func:`minting_public_ids` hands the 26 characters after the prefix to the
+caller for the length of a block: an application that rebuilds the same data
+again and again (a demo, a fixture) names its rows the same way each time, so a
+link to one survives the rebuild. Outside such a block every id is a new ULID.
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+
 import ulid
+
+#: Who mints the ids of the open :func:`minting_public_ids` block, if any.
+_MINT: ContextVar[Callable[[type], str] | None] = ContextVar(
+    "cara_public_id_mint", default=None
+)
+
+
+@contextmanager
+def minting_public_ids(mint: Callable[[type], str]) -> Iterator[None]:
+    """Inside the block ``mint(model)`` answers the 26 characters every new
+    ``public_id`` carries after its model's prefix. It owes them unique per
+    model: the column's own unique index refuses a repeat."""
+    token = _MINT.set(mint)
+    try:
+        yield
+    finally:
+        _MINT.reset(token)
 
 
 class _AutoPublicIdObserver:
@@ -78,5 +104,7 @@ class MakesPublicId:
 
     @classmethod
     def generate_public_id(cls) -> str:
-        """Generate a prefixed ULID-based public ID."""
-        return f"{cls.__public_id_prefix__}{str(ulid.new())}"
+        """Generate a prefixed ULID-based public ID (:func:`minting_public_ids`
+        while one is open)."""
+        mint = _MINT.get()
+        return f"{cls.__public_id_prefix__}{mint(cls) if mint else ulid.new()}"

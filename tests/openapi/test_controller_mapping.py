@@ -64,6 +64,59 @@ class ThingController:
 
         assert mapping["ThingController@index"] == ("ThingResource", True)
 
+    @pytest.mark.parametrize("through_a_local", [False, True])
+    def test_the_responses_data_outranks_a_collection_in_its_meta(
+        self, tmp_path: Path, through_a_local: bool
+    ):
+        """A page that answers its rows and, in ``meta``, how old they are was
+        published as a list of the freshness rows."""
+        rows = "ThingResource.collection(page)"
+        data = f"rows = {rows}" if through_a_local else "pass"
+        mapping = ControllerActionMapper(
+            _controllers(
+                tmp_path,
+                ThingController=f"""
+class ThingController:
+    async def index(self, request, response):
+        meta = await self._index_meta()
+        {data}
+        return response.paginated({"rows" if through_a_local else rows}, **meta)
+
+    async def _index_meta(self):
+        return {{"freshness": FreshnessResource.collection(ages)}}
+""",
+            ),
+            {"ThingResource", "FreshnessResource"},
+        ).map()
+
+        assert mapping["ThingController@index"] == ("ThingResource", True)
+
+    def test_a_dict_the_response_answers_is_not_the_record_of_its_refusal(
+        self, tmp_path: Path
+    ):
+        """A delete that answers ``{"deleted": True}`` and shows the standing
+        record in its 409 was published as answering that record."""
+        mapping = ControllerActionMapper(
+            _controllers(
+                tmp_path,
+                ThingController="""
+class ThingController:
+    async def destroy(self, request, response):
+        try:
+            self.service.delete(row)
+        except Conflict as conflict:
+            raise conflict.showing(self._thing(conflict.record).to_dict())
+        return response.envelope({"deleted": True})
+
+    def _thing(self, row):
+        return ThingResource(row)
+""",
+            ),
+            {"ThingResource"},
+        ).map()
+
+        assert "ThingController@destroy" not in mapping
+
     def test_follows_delegation_more_than_one_hop(self, tmp_path: Path):
         """The serializer is often two hops down, not one.
 

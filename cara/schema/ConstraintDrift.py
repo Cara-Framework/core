@@ -18,8 +18,16 @@ from __future__ import annotations
 
 import re
 
+from cara.schema.CheckRecipe import entry_checks, validate_check
 from cara.schema.DeclaredIndex import quoted_name, stored_name
-from cara.schema.LiveSchema import LiveSchema, constraint_body, declared_columns
+from cara.schema.LiveSchema import (
+    LiveSchema,
+    constraint_body,
+    declared_columns,
+    declared_renames,
+    missing_columns,
+    renamed_body,
+)
 from cara.schema.Objects import (
     _declared_checks,
     _foreign_key_clause,
@@ -28,32 +36,6 @@ from cara.schema.Objects import (
 )
 from cara.schema.Operation import DESTRUCTIVE, LOCKING, Operation
 from cara.schema.Vocabulary import postgres_type
-
-#: ``ADD CONSTRAINT <name> CHECK (`` in a model's named DDL; the body is read
-#: from the opening paren by :func:`_balanced_body`.
-_NAMED_CHECK_RE = re.compile(
-    r"ADD\s+CONSTRAINT\s+\"?(?P<name>\w+)\"?\s+CHECK\s*\(", re.IGNORECASE
-)
-
-
-def _balanced_body(sql: str, start: int) -> str | None:
-    """The text inside the paren that opens at ``start - 1``, quote-aware."""
-    depth, position, quote = 1, start, None
-    while position < len(sql):
-        char = sql[position]
-        if quote:
-            if char == quote:
-                quote = None
-        elif char in "'\"":
-            quote = char
-        elif char == "(":
-            depth += 1
-        elif char == ")":
-            depth -= 1
-            if depth == 0:
-                return sql[start:position].strip()
-        position += 1
-    return None
 
 
 def raw_checks(model: dict) -> list[tuple[str, str]]:
@@ -65,14 +47,11 @@ def raw_checks(model: dict) -> list[tuple[str, str]]:
     clean (logic audit, 2026-11-12). Read here in the field-check shape, they
     go through the same server spelling and the same replace recipe.
     """
-    found: list[tuple[str, str]] = []
-    for entry in model.get("indexes") or []:
-        sql = entry.get("up") or ""
-        for match in _NAMED_CHECK_RE.finditer(sql):
-            body = _balanced_body(sql, match.end())
-            if body:
-                found.append((stored_name(match.group("name")), body))
-    return found
+    return [
+        check
+        for entry in model.get("indexes") or []
+        for check in entry_checks(entry.get("up") or "")
+    ]
 
 
 def _all_declared_checks(model: dict, table: str) -> list[tuple[str, str]]:
@@ -103,21 +82,10 @@ def _names_any(expression: str, columns) -> bool:
     return any(re.search(rf'\b"?{re.escape(c)}"?\b', expression) for c in columns)
 
 
-def _renamed_body(body: str, renames: dict[str, str]) -> str:
-    """``body`` with each old column name spelled as its new one.
-
-    A replace's reverse runs before the rename's own reverse (rollback is
-    newest first), while the column still carries its new name.
-    """
-    for new, old in renames.items():
-        spelled = new if re.fullmatch(r"[a-z_][a-z0-9_]*", new) else f'"{new}"'
-        body = re.sub(rf'(?<![\w"])"?{re.escape(old)}"?(?![\w"])', spelled, body)
-    return body
-
-
 def probe_reshapes(models: list[dict], live: LiveSchema) -> dict[str, list[str]]:
-    """Per table, the ``ALTER TABLE`` clauses that give the CHECK probe the
-    POST-plan column set: declared renames, then declared columns not there.
+    """Per table, the ``ALTER TABLE`` clauses that give the probe the
+    POST-plan column set: declared renames, then the declared columns missing
+    after them (:func:`cara.schema.LiveSchema.missing_columns`).
 
     The probe copied the LIVE table, so a declared CHECK naming a column the
     same plan adds or renames could not attach and was skipped as unchanged:
@@ -130,14 +98,11 @@ def probe_reshapes(models: list[dict], live: LiveSchema) -> dict[str, list[str]]
         columns = (live.tables or {}).get(table)
         if not table or columns is None or not model.get("fields"):
             continue
-        renames = {
-            str(new): str(old)
-            for new, old in (model.get("renamed_from") or {}).items()
-            if str(old) in columns and str(new) not in columns
-        }
+        renames = declared_renames(model, columns)
         found = [f'RENAME COLUMN "{old}" TO "{new}"' for new, old in renames.items()]
+        missing = missing_columns(model, columns)
         for name, spec in declared_columns(model).items():
-            if name in columns or name in renames:
+            if name not in missing:
                 continue
             type_sql = postgres_type(spec["type"], spec.get("params"))
             if type_sql:
@@ -188,18 +153,18 @@ def changed_checks(
             continue
         # A pure rename is not a changed body: Postgres renames the column
         # reference inside the constraint along with the column.
-        settled = _renamed_body(respelled_bodies.get(name) or current, renamed)
+        settled = renamed_body(respelled_bodies.get(name) or current, renamed)
         if wanted and constraint_body(settled) == constraint_body(wanted):
             if left_not_valid(live, table, name):
                 operations.append(
-                    _validate_check(
+                    validate_check(
                         table,
                         name,
                         expression,
-                        "finish a CHECK that was attached and never validated",
-                        f"{table} holds rows violating {name} — repair the data "
+                        reason="finish a CHECK that was attached and never validated",
+                        failure=f"{table} holds rows violating {name} — repair the data "
                         "before validating the constraint",
-                        "the ADD CONSTRAINT's reverse removes the constraint",
+                        undone_by="the ADD CONSTRAINT's reverse removes the constraint",
                     )
                 )
             continue
@@ -215,7 +180,7 @@ def changed_checks(
                 reverse_sql=(
                     f'ALTER TABLE "{table}" DROP CONSTRAINT IF EXISTS '
                     f"{quoted_name(name)}, ADD CONSTRAINT {quoted_name(name)} "
-                    f"{_renamed_body(constraint_body(current), renamed)}"
+                    f"{renamed_body(constraint_body(current), renamed)}"
                     f"{_as_found(live, table, name)}"
                 ),
                 safety=LOCKING,
@@ -234,14 +199,14 @@ def changed_checks(
             )
         )
         operations.append(
-            _validate_check(
+            validate_check(
                 table,
                 name,
                 expression,
-                "prove the existing rows satisfy the replaced CHECK",
-                f"{table} holds rows the declared {name} refuses — repair "
+                reason="prove the existing rows satisfy the replaced CHECK",
+                failure=f"{table} holds rows the declared {name} refuses — repair "
                 "the data before validating the constraint",
-                "the paired replace's reverse restores the old body",
+                undone_by="the paired replace's reverse restores the old body",
             )
         )
     return operations
@@ -268,23 +233,6 @@ def _as_found(live: LiveSchema, table: str, name: str) -> str:
     proves the rows as it attaches — the validated state the forward found.
     """
     return " NOT VALID" if left_not_valid(live, table, name) else ""
-
-
-def _validate_check(
-    table: str, name: str, expression: str, reason: str, failure: str, undone_by: str
-) -> Operation:
-    return Operation(
-        kind="validate_check",
-        table=table,
-        key=f"{table}:{name}:validate",
-        forward_sql=f'ALTER TABLE "{table}" VALIDATE CONSTRAINT {quoted_name(name)}',
-        reverse_sql=None,
-        safety=LOCKING,
-        reason=reason,
-        preflight_sql=f'SELECT 1 FROM "{table}" WHERE NOT ({expression}) LIMIT 1',
-        preflight_failure=failure,
-        notes=(f"no reverse recorded: validation has nothing to undo — {undone_by}",),
-    )
 
 
 #: A foreign key as text: ``pg_get_constraintdef``, or a model's named DDL.

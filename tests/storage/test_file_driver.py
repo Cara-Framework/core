@@ -201,3 +201,110 @@ def test_a_delete_that_loses_the_race_answers_already_gone(tmp_path, monkeypatch
     monkeypatch.setattr(os, "remove", remove_after_a_rival)
 
     assert driver.delete("photos/7/a.jpg") is False
+
+
+def test_a_stream_reads_the_object_without_holding_it(tmp_path) -> None:
+    driver = FileDriver(str(tmp_path / "store"))
+    driver.put("imports/7/a.csv", b"sku,title\nA,Alpha\n")
+
+    with driver.open("imports/7/a.csv") as stream:
+        assert stream.readline() == b"sku,title\n"
+        stream.seek(0)
+        assert stream.read() == b"sku,title\nA,Alpha\n"
+    with pytest.raises(KeyNotFoundException):
+        driver.open("imports/7/none.csv")
+
+
+def test_chunks_land_together_or_not_at_all(tmp_path) -> None:
+    driver = FileDriver(str(tmp_path / "store"))
+    driver.put_chunks("a/b.csv", (piece for piece in (b"one,", b"two")))
+    assert driver.get("a/b.csv") == b"one,two"
+
+    def broken():
+        yield b"half"
+        raise ValueError("the source failed")
+
+    with pytest.raises(ValueError, match="the source failed"):
+        driver.put_chunks("a/b.csv", broken())
+    assert driver.get("a/b.csv") == b"one,two"
+    assert [entry.key for entry in driver.entries("a")] == ["a/b.csv"]
+
+
+def test_a_part_sent_twice_lands_once(tmp_path) -> None:
+    driver = FileDriver(str(tmp_path / "store"))
+
+    assert driver.append("up/x.part", b"abc", offset=0, create=True) == 3
+    assert driver.append("up/x.part", b"abc", offset=0) == 3
+    assert driver.append("up/x.part", b"def", offset=3) == 6
+    # The retry of a part whose answer was lost, and a part that skips one.
+    assert driver.append("up/x.part", b"def", offset=3) == 6
+    assert driver.append("up/x.part", b"zzz", offset=9) == 6
+    assert driver.get("up/x.part") == b"abcdef"
+    # Only ``create`` makes an object, and only from its first byte.
+    for offset, create in ((0, False), (3, False), (3, True)):
+        with pytest.raises(KeyNotFoundException):
+            driver.append("up/none.part", b"abc", offset=offset, create=create)
+    assert [entry.key for entry in driver.entries("up")] == ["up/x.part"]
+
+
+def test_a_part_cut_short_is_finished_by_the_same_part(tmp_path) -> None:
+    driver = FileDriver(str(tmp_path / "store"))
+    driver.append("up/x.part", b"abcd", offset=0, create=True)
+
+    assert driver.append("up/x.part", b"cdef", offset=2) == 6
+    assert driver.get("up/x.part") == b"abcdef"
+
+
+def test_a_move_replaces_the_target_and_leaves_no_source(tmp_path) -> None:
+    driver = FileDriver(str(tmp_path / "store"))
+    driver.put("up/x.csv", b"new")
+    driver.put("imports/7/a.csv", b"old")
+
+    driver.move("up/x.csv", "imports/7/a.csv")
+
+    assert driver.get("imports/7/a.csv") == b"new"
+    assert not driver.exists("up/x.csv")
+    with pytest.raises(KeyNotFoundException):
+        driver.move("up/x.csv", "imports/7/a.csv")
+    with pytest.raises(StorageException):
+        driver.move("imports/7/a.csv", "../outside.csv")
+
+
+def test_entries_name_size_and_age_and_stay_below_the_prefix(tmp_path) -> None:
+    driver = FileDriver(str(tmp_path / "store"))
+    driver.put("imports/7/uploads/a.csv", b"12345")
+    driver.put("imports/8/uploads/b.csv", b"1")
+
+    [entry] = driver.entries("imports/7")
+
+    assert (entry.key, entry.size) == ("imports/7/uploads/a.csv", 5)
+    assert entry.modified_at > 0
+    assert list(driver.entries("imports/9")) == []
+
+
+def test_a_write_whose_process_was_killed_is_dropped_once_it_is_old(tmp_path) -> None:
+    driver = FileDriver(str(tmp_path / "store"))
+    driver.put("imports/7/a.csv", b"whole")
+    here = tmp_path / "store" / "imports" / "7"
+
+    def killed():
+        yield b"half"
+        # What SIGKILL leaves: the temp file, and nothing that removes it.
+        [left] = here.glob(".tmp-*")
+        os.link(left, here / ".tmp-1-old")
+        os.link(left, here / ".tmp-1-new")
+
+    driver.put_chunks("imports/7/b.csv", killed())
+    (here / ".tmp-1-new").unlink()
+    (here / ".tmp-1-new").write_bytes(b"still being written")
+    for name in (".tmp-1-old", "a.csv"):
+        os.utime(here / name, (1_000, 1_000))
+
+    assert driver.drop_cut_short("imports", before=2_000) == 1
+
+    assert sorted(path.name for path in here.iterdir()) == [
+        ".tmp-1-new",
+        "a.csv",
+        "b.csv",
+    ]
+    assert driver.drop_cut_short("nothing-here", before=2_000) == 0

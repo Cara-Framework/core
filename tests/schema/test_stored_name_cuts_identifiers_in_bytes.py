@@ -26,7 +26,7 @@ from cara.schema import (
     stored_name,
 )
 from cara.schema.ConstraintDrift import raw_checks, raw_foreign_keys
-from cara.schema.NamedDdlBodies import declared_routines
+from cara.schema.DeclaredRoutines import declared_routines
 from cara.schema.Objects import _declared_checks, declared_foreign_keys
 
 #: 62 ASCII bytes and then two-byte characters: byte 63 is the FIRST byte

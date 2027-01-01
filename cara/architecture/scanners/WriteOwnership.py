@@ -53,6 +53,7 @@ _RAW_SQL_CALLS = frozenset(
         "insert",
         "select",
         "select_one",
+        "select_prepared",
         "statement",
         "unprepared",
         "update",

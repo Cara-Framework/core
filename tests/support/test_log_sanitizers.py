@@ -60,6 +60,11 @@ class TestEmailMask:
         result = email_mask("alice@company.co.uk")
         assert result.endswith("@company.co.uk")
 
+    def test_a_line_break_or_a_second_address_never_shows(self):
+        tail = "alice@company.com\r\nBcc: mallory@evil.test\n[ERROR] forged"
+        assert email_mask(tail) == "a******@evil.test"
+        assert email_mask("alice@company.com\n[ERROR] forged") == "a******@company.com"
+
 
 # ── mask_token ──────────────────────────────────────────────────────
 

@@ -16,6 +16,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
         ".ModelMigrationComparator",
         "ModelMigrationComparator",
     ),
+    "SchemaMetadata": (".SchemaMetadata", "SchemaMetadata"),
     "migration_table_actions": (".ModelMigrationComparator", "migration_table_actions"),
     "summarize_change_name": (".ModelMigrationComparator", "summarize_change_name"),
 }
@@ -31,6 +32,7 @@ __all__ = [
     "ModelDeclarationRefused",
     "ModelDiscoverer",
     "ModelMigrationComparator",
+    "SchemaMetadata",
     "migration_table_actions",
     "summarize_change_name",
 ]

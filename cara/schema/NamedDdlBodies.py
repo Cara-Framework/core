@@ -10,374 +10,51 @@ scratch migrated from zero, the append-only guard
 never reached a deployed database through EVOLVE, and the old body kept
 running with every gate reading clean.
 
-So the bodies are compared:
-
-* **A function** as the SERVER spells it: the declared statement is created
-  as a ``pg_temp`` function in the probe session and its
-  ``pg_get_functiondef`` is compared, name taken out, with the live one. A
-  body comparison alone (``prosrc`` and the language) let a function switch
-  between SECURITY DEFINER and INVOKER, or change its ``SET search_path``,
-  volatility, strictness or result type, and never reach a deployed
-  database. Only a declaration the probe cannot build falls back to the
-  body: what ``pg_proc`` stores verbatim, against the declared quoted body.
-  Whitespace is the only thing normalized on either path, because PL/pgSQL
-  keeps the source exactly as written.
-* **A trigger** as the SERVER spells it: the declared statement is run on a
-  session TEMP copy of the table and ``pg_get_triggerdef`` reads it back,
-  the same probe :mod:`cara.schema.LiveSchema` uses for CHECKs, because the
-  server reorders events and deparses ``WHEN`` clauses.
+So the bodies are compared, each as the SERVER spells it
+(:mod:`cara.schema.NamedDdlProbe`), and a trigger that matches and does not fire is
+switched on again (:mod:`cara.schema.DisabledTriggers`).
 
 A difference becomes one ``replace_routine`` operation that runs the entry's
 own ``up`` (every entry is ``CREATE OR REPLACE``) and whose reverse is the
-server's own text of the previous definition.
+server's own text of the previous definition. A function that statement cannot
+change (another result, other argument types) becomes a ``recreate_routine``
+operation instead: dropped and created again with everything that depends on it
+(:mod:`cara.schema.FunctionRebuild`). Whether it can is the server's answer on
+the probe, not a rule restated here.
+
+An entry is planned by ONE operation, since each runs its whole ``up``. With
+something in it changed and something else missing, that is the routine's: it
+takes the create's lock class, preflight and notes with it
+(:func:`absorb_creates`), and its reverse drops what was missing.
 """
 
 from __future__ import annotations
 
-import logging
 import re
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from itertools import pairwise
 
-from cara.exceptions import QueryException
-from cara.schema.ConstraintDrift import _parsed_foreign_key
-from cara.schema.DeclaredIndex import stored_name
-from cara.schema.DeclaredSpelling import _probe_table
-from cara.schema.LiveSchema import LiveSchema, sql_literal
-from cara.schema.Objects import _foreign_key_preflight, created_objects
-from cara.schema.Operation import ADDITIVE, LOCKING, Operation
-
-_FUNCTION_RE = re.compile(
-    r"CREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+(?:\"?\w+\"?\.)?\"?(?P<name>\w+)\"?\s*\(",
-    re.IGNORECASE,
+from cara.exceptions import SchemaPlanRefused
+from cara.schema.DeclaredRoutines import (
+    _TRIGGER_RE,
+    _flat,
+    declared_routines,
+    function_shape,
+    trigger_shape,
 )
+from cara.schema.DisabledTriggers import disabled_triggers
+from cara.schema.EntryStatements import (
+    creations,
+    locks_table,
+    statement_end,
+    undo_creation,
+)
+from cara.schema.FunctionRebuild import merged, rebuild_sql, signature
+from cara.schema.LiveSchema import LiveSchema
+from cara.schema.Objects import created_objects
+from cara.schema.Operation import ADDITIVE, LOCKING, SAFETY_ORDER, Operation
+
 _PLAIN_FUNCTION_RE = re.compile(r"\bCREATE\s+FUNCTION\b", re.IGNORECASE)
-_TRIGGER_RE = re.compile(
-    r"CREATE\s+(?P<replace>OR\s+REPLACE\s+)?(?:CONSTRAINT\s+)?TRIGGER\s+\"?(?P<name>\w+)\"?",
-    re.IGNORECASE,
-)
-_BODY_RE = re.compile(
-    r"\bAS\s+(?:(?P<tag>\$\w*\$)(?P<dollar>.*?)(?P=tag)|'(?P<quoted>(?:[^']|'')*)')",
-    re.IGNORECASE | re.DOTALL,
-)
-_LANGUAGE_RE = re.compile(r"\bLANGUAGE\s+'?\"?(?P<language>\w+)", re.IGNORECASE)
-#: ``pg_get_functiondef``'s head up to the argument list: the (schema
-#: qualified) name is the one thing a probe in ``pg_temp`` spells otherwise.
-_FUNCTIONDEF_HEAD_RE = re.compile(
-    r"^\s*CREATE\s+OR\s+REPLACE\s+(?P<kind>FUNCTION|PROCEDURE)\s+[^(]+\(",
-    re.IGNORECASE,
-)
-
-_logger = logging.getLogger("cara.schema")
-
-
-def _flat(text: str) -> str:
-    return " ".join(str(text or "").split())
-
-
-def declared_routines(model: dict) -> list[dict]:
-    """Each ``__indexes__`` entry that creates a function or a trigger.
-
-    ``{"label", "up", "functions": [(name, body, language)],
-    "function_statements": [statement], "triggers": [(name, statement)]}``;
-    ``function_statements`` runs parallel to ``functions``: the whole
-    ``CREATE FUNCTION`` statement, header clauses after the body included.
-    """
-    found: list[dict] = []
-    for entry in model.get("indexes") or []:
-        up = entry.get("up") or ""
-        functions = []
-        function_statements = []
-        for match in _FUNCTION_RE.finditer(up):
-            body = _BODY_RE.search(up, match.end())
-            language = _LANGUAGE_RE.search(up, match.end())
-            if body is None:
-                continue
-            text = (
-                body["dollar"]
-                if body["tag"] is not None
-                else body["quoted"].replace("''", "'")
-            )
-            functions.append(
-                (
-                    stored_name(match["name"]),
-                    _flat(text),
-                    (language["language"] if language else "").lower(),
-                )
-            )
-            # A ";" inside the body is the body's; the statement ends at the
-            # first one after it (LANGUAGE, SECURITY, SET may follow the body).
-            end = up.find(";", body.end())
-            function_statements.append(up[match.start() : end if end >= 0 else None])
-        triggers = []
-        for match in _TRIGGER_RE.finditer(up):
-            end = up.find(";", match.end())
-            triggers.append(
-                (
-                    stored_name(match["name"]),
-                    up[match.start() : end if end >= 0 else None],
-                )
-            )
-        if functions or triggers:
-            found.append(
-                {
-                    "label": entry.get("name") or "",
-                    "up": up,
-                    "functions": functions,
-                    "function_statements": function_statements,
-                    "triggers": triggers,
-                }
-            )
-    return found
-
-
-def _on_relation(table: str, probe: str | None = None) -> re.Pattern:
-    names = "|".join(re.escape(name) for name in (table, probe) if name)
-    return re.compile(rf'\bON\s+(?:[\w"]+\.)?"?(?:{names})"?(?=\s)', re.IGNORECASE)
-
-
-def trigger_shape(definition: str, table: str, probe: str | None = None) -> str:
-    """A ``pg_get_triggerdef`` with the relation it sits on taken out."""
-    return _flat(_on_relation(table, probe).sub(f"ON {table}", definition or "", count=1))
-
-
-def function_shape(definition: str) -> str:
-    """A ``pg_get_functiondef`` with the function's (qualified) name taken
-    out: arguments, result, language, SECURITY, volatility, strictness,
-    parallel safety, ``SET`` options and body are what is compared."""
-    return _flat(
-        _FUNCTIONDEF_HEAD_RE.sub(
-            lambda match: f"CREATE OR REPLACE {match['kind'].upper()} (",
-            definition or "",
-            count=1,
-        )
-    )
-
-
-def read_named_ddl(
-    live_schema, live: LiveSchema, models: list[dict], schema_name: str | None = None
-) -> LiveSchema:
-    """Live trigger/function definitions, and the declared triggers as the
-    server spells them on a TEMP probe of their table.
-
-    Best effort on the probe, as for CHECKs: a declared trigger that would not
-    build there is left out, and one left out is never called changed.
-    """
-    target = schema_name or live_schema.get_schema() or "public"
-    run = live_schema.query_executor.get_query_result
-    triggers: dict[str, dict[str, str]] = {}
-    for row in (
-        run(
-            "SELECT c.relname AS table_name, t.tgname AS trigger_name, "
-            "pg_get_triggerdef(t.oid) AS definition "
-            "FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid "
-            "JOIN pg_namespace n ON n.oid = c.relnamespace "
-            f"WHERE n.nspname = '{sql_literal(target)}' AND NOT t.tgisinternal"
-        )
-        or []
-    ):
-        triggers.setdefault(row["table_name"], {})[row["trigger_name"]] = str(
-            row["definition"]
-        )
-    # A guard that exists but does not fire (``DISABLE TRIGGER`` left behind
-    # by a hand data fix, or ``DISABLE TRIGGER ALL`` switching a FOREIGN KEY's
-    # internal triggers off) reads as present by name AND by body.
-    #
-    # A row trigger of a partitioned table fires through its CLONE on each
-    # partition, and every clone has its own ``tgenabled``: ``ALTER TABLE
-    # event_log_p07 DISABLE TRIGGER event_log_immutable`` leaves the parent's
-    # row enabled and that partition's rows editable. Partitions are hidden
-    # from the live catalogue (``LivePartitions.without_partitions``), so a
-    # clone keyed by its own relation was never looked at. Each one is keyed
-    # by the ROOT table of its tree (``pg_partition_root``) and its ROOT
-    # trigger (``tgparentid``), and keeps the relation it is off on; a
-    # FOREIGN KEY trigger is reported under its ROOT constraint
-    # (``conparentid``) and the root of the table that key constrains.
-    disabled: dict[str, dict[str, tuple]] = {}
-    for row in (
-        run(
-            "WITH RECURSIVE off AS ("
-            "SELECT t.oid AS trigger_oid, t.tgname, t.tgenabled::text AS state, "
-            "t.tgrelid, t.tgparentid, "
-            "CASE WHEN t.tgisinternal THEN con.oid END AS constraint_oid "
-            "FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid "
-            "JOIN pg_namespace n ON n.oid = c.relnamespace "
-            "LEFT JOIN pg_constraint con ON con.oid = t.tgconstraint "
-            f"WHERE n.nspname = '{sql_literal(target)}' "
-            "AND t.tgenabled IN ('D', 'R') "
-            "AND (NOT t.tgisinternal OR con.contype = 'f')"
-            "), trigger_root AS ("
-            "SELECT trigger_oid AS clone, trigger_oid AS root, tgparentid AS parent "
-            "FROM off "
-            "UNION SELECT r.clone, p.oid, p.tgparentid "
-            "FROM trigger_root r JOIN pg_trigger p ON p.oid = r.parent"
-            "), constraint_root AS ("
-            "SELECT con.oid AS clone, con.oid AS root, con.conparentid AS parent "
-            "FROM off JOIN pg_constraint con ON con.oid = off.constraint_oid "
-            "UNION SELECT r.clone, p.oid, p.conparentid "
-            "FROM constraint_root r JOIN pg_constraint p ON p.oid = r.parent"
-            ") "
-            "SELECT root_table.relname AS table_name, "
-            "root_trigger.tgname AS trigger_name, "
-            "relation.relname AS relation_name, off.tgname AS relation_trigger, "
-            "off.state, root_con.conname AS constraint_name, "
-            "constrained.relname AS constrained_table, "
-            "pg_get_constraintdef(root_con.oid) AS constraint_definition "
-            "FROM off JOIN pg_class relation ON relation.oid = off.tgrelid "
-            "JOIN pg_class root_table ON root_table.oid = "
-            "COALESCE(pg_partition_root(off.tgrelid), off.tgrelid) "
-            "JOIN trigger_root tr ON tr.clone = off.trigger_oid AND tr.parent = 0 "
-            "JOIN pg_trigger root_trigger ON root_trigger.oid = tr.root "
-            "LEFT JOIN constraint_root cr "
-            "ON cr.clone = off.constraint_oid AND cr.parent = 0 "
-            "LEFT JOIN pg_constraint root_con ON root_con.oid = cr.root "
-            "LEFT JOIN pg_class constrained ON constrained.oid = "
-            "COALESCE(pg_partition_root(root_con.conrelid), root_con.conrelid) "
-            "ORDER BY 1, 2, 3, 4"
-        )
-        or []
-    ):
-        switched = disabled.setdefault(row["table_name"], {})
-        earlier = switched.get(row["trigger_name"])
-        switched[row["trigger_name"]] = (
-            (earlier[0] if earlier else ())
-            + ((row["relation_name"], row["relation_trigger"], str(row["state"])),),
-            row.get("constraint_name"),
-            row.get("constrained_table"),
-            row.get("constraint_definition"),
-        )
-    functions: dict[str, list[dict]] = {}
-    for row in (
-        run(
-            "SELECT p.proname AS name, p.prosrc AS source, l.lanname AS language, "
-            "pg_get_functiondef(p.oid) AS definition "
-            "FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace "
-            "JOIN pg_language l ON l.oid = p.prolang "
-            f"WHERE n.nspname = '{sql_literal(target)}' AND p.prokind IN ('f', 'p')"
-        )
-        or []
-    ):
-        functions.setdefault(row["name"], []).append(
-            {
-                "source": _flat(row["source"]),
-                "language": str(row["language"] or "").lower(),
-                "definition": str(row["definition"]),
-            }
-        )
-
-    declared: dict[str, dict[str, str]] = {}
-    declared_functions: dict[str, str] = {}
-    manager = live_schema.query_executor.connection_manager
-    connection = manager.create_connection_instance()
-    try:
-        for model in models:
-            for routine in declared_routines(model):
-                for (name, _body, _language), statement in zip(
-                    routine["functions"], routine["function_statements"], strict=True
-                ):
-                    key = _flat(statement)
-                    if name not in functions or key in declared_functions:
-                        continue
-                    spelled = _spell_function(connection, name, statement)
-                    if spelled:
-                        declared_functions[key] = function_shape(spelled)
-            table = model.get("table")
-            present = triggers.get(table, {})
-            wanted = [
-                pair
-                for routine in declared_routines(model)
-                for pair in routine["triggers"]
-                if pair[0] in present
-            ]
-            if not wanted or table not in live.tables:
-                continue
-            with _probe_table(connection, target, table, "trigger") as probe:
-                if probe is None:
-                    continue
-                for name, statement in wanted:
-                    spelled = _spell_trigger(connection, table, probe, name, statement)
-                    if spelled:
-                        declared.setdefault(table, {})[name] = trigger_shape(
-                            spelled, table, probe
-                        )
-    finally:
-        manager.release(connection)
-    return replace(
-        live,
-        trigger_definitions=triggers,
-        declared_trigger_definitions=declared,
-        function_definitions=functions,
-        declared_function_definitions=declared_functions,
-        disabled_triggers=disabled,
-    )
-
-
-#: The session-temporary name a declared function is spelled under.
-_FUNCTION_PROBE = "_cara_function_probe"
-
-
-def _spell_function(connection, name: str, statement: str):
-    """``pg_get_functiondef`` of ``statement`` created in ``pg_temp``; None
-    when the server refuses to build it (the caller then compares the body
-    alone, and says so).
-
-    The CREATE and the read run in ONE transaction. Outside a transaction
-    Cara's connection hands its session back after every statement, so the
-    read could land on a session whose ``pg_temp`` holds no probe (no pool,
-    or a pool that hands out another session) and every function fell back
-    to the body comparison in silence. The transaction pins the session, and
-    its rollback removes the probe.
-    """
-    on_probe = _FUNCTION_RE.sub(
-        f'CREATE FUNCTION pg_temp."{_FUNCTION_PROBE}"(', statement, count=1
-    )
-    refused: QueryException | None = None
-    rows = None
-    connection.begin()
-    try:
-        connection.query(on_probe, ())
-        rows = connection.query(
-            "SELECT pg_get_functiondef(p.oid) AS definition FROM pg_proc p "
-            "WHERE p.pronamespace = pg_my_temp_schema() AND p.proname = %s",
-            (_FUNCTION_PROBE,),
-        )
-    except QueryException as exc:
-        # Refused (a role without TEMP, a body naming what does not exist
-        # yet). A lost database is not that, and propagates.
-        refused = exc
-    finally:
-        connection.rollback()
-    row = rows[0] if isinstance(rows, list) and rows else rows
-    if isinstance(row, dict) and row.get("definition"):
-        return str(row["definition"])
-    _logger.warning(
-        "function probe could not spell %s; only its body and language are "
-        "compared this run, not SECURITY, SET or the rest of its header",
-        name,
-        exc_info=refused,
-    )
-    return None
-
-
-def _spell_trigger(connection, table: str, probe: str, name: str, statement: str):
-    on_probe = _on_relation(table).sub(f'ON pg_temp."{probe}"', statement, count=1)
-    try:
-        connection.query(on_probe, ())
-        rows = connection.query(
-            "SELECT pg_get_triggerdef(oid) AS definition FROM pg_trigger "
-            "WHERE tgrelid = %s::regclass AND tgname = %s",
-            (f'pg_temp."{probe}"', name),
-        )
-    except QueryException:
-        # A declared trigger the probe cannot build is left unspelled, never
-        # called changed. A lost database is not that, and propagates.
-        _logger.debug("trigger probe could not build %s", name, exc_info=True)
-        return None
-    row = rows[0] if isinstance(rows, list) and rows else rows
-    return (
-        str(row["definition"])
-        if isinstance(row, dict) and row.get("definition")
-        else None
-    )
 
 
 def _forward(up: str) -> str:
@@ -396,238 +73,346 @@ def _trigger_table(sql: str, match: re.Match) -> str:
     return target.group(1) if target else '""'
 
 
+@dataclass(frozen=True)
+class _FunctionChange:
+    """One declared function the database runs otherwise."""
+
+    name: str
+    arguments: str | None
+    #: The declaration, as the entry's ``up`` holds it.
+    statement: str
+    #: The live overloads it takes the place of; empty when only others exist.
+    was: tuple[dict, ...]
+    #: Whether getting there, and getting back, needs DROP + CREATE.
+    rebuild: bool = False
+    rebuild_back: bool = False
+
+    @property
+    def dependants(self) -> list:
+        return merged(overload.get("dependants") or () for overload in self.was)
+
+    @property
+    def unmakeable(self) -> list[str]:
+        return [d.description for d in self.dependants if d.kind == "other"]
+
+    def renewed(self) -> list[tuple[str, str]]:
+        """``(signature that goes, signature that comes)``, forward."""
+        comes = signature(self.name, self.arguments or "")
+        return [(signature(self.name, o["arguments"]), comes) for o in self.was]
+
+
+def undeclared_overloads(name: str, live: LiveSchema) -> list[dict]:
+    """The live overloads of a DECLARED function name that no model declares.
+
+    Empty when one declaration of the name could not be spelled: it may be
+    any of them.
+    """
+    if None in _declared_arguments(name, live):
+        return []
+    return _unaccounted_overloads(name, live)
+
+
+def _declared_arguments(name: str, live: LiveSchema) -> set[str | None]:
+    """The argument types of every declaration of ``name``; None for one the
+    server could not spell."""
+    return {
+        function.arguments
+        for function in (live.declared_function_definitions or {}).values()
+        if function.name == name
+    }
+
+
+def _unaccounted_overloads(name: str, live: LiveSchema) -> list[dict]:
+    """The live overloads of ``name`` that no SPELLED declaration is: each may be
+    the one a declaration the server could not spell takes the place of."""
+    declared = _declared_arguments(name, live)
+    return [
+        o
+        for o in (live.function_definitions or {}).get(name) or []
+        if o.get("arguments") not in declared and o.get("kind", "f") == "f"
+    ]
+
+
+def _function_change(
+    name: str, body: str, language: str, statement: str, live: LiveSchema
+) -> _FunctionChange | None:
+    """How the live function differs from the declared one, or None.
+
+    Spelled by the server (:func:`read_named_ddl`), the whole definition is
+    compared with the overload of the SAME argument types, so SECURITY
+    DEFINER / INVOKER, ``SET search_path``, volatility, strictness, parallel
+    safety and the result type count, not the body alone. Without a spelling
+    only the body and the language can be compared.
+
+    A declaration that cannot be built in the database as it stands is a new
+    overload where every live function of the name is another declaration's: the
+    plan creates it after the table it names. Beside a live one nobody else
+    declares it raises ``SchemaPlanRefused``: a plan that said nothing, or
+    ``CREATE OR REPLACE``, failed in the apply, with the stack offline.
+    """
+    overloads = (live.function_definitions or {}).get(name) or []
+    declared = (live.declared_function_definitions or {}).get(_flat(statement))
+    if declared is not None and declared.unbuildable:
+        strays = _unaccounted_overloads(name, live)
+        if strays:
+            there = ", ".join(f"{name}({o.get('arguments') or ''})" for o in strays)
+            raise SchemaPlanRefused(
+                f"function {name}(): what the model declares cannot be built in the "
+                f"database yet ({declared.unbuildable}), and no other declaration "
+                f"accounts for {there}, which is there. Whether the new one takes its "
+                f"place cannot be asked. Release what the function names first and "
+                f"the function in the release after"
+            )
+        return _FunctionChange(name, None, statement, ())
+    if declared is None or declared.shape is None:
+        if not overloads or any(
+            o["source"] == body and (not language or o["language"] == language)
+            for o in overloads
+        ):
+            return None
+        return _FunctionChange(name, None, statement, tuple(overloads))
+    arguments = declared.arguments
+    same = [o for o in overloads if o.get("arguments") == arguments]
+    if not same:
+        # Other argument types are another function to the server: a CREATE OR
+        # REPLACE would leave the old overload beside the new one.
+        strays = tuple(undeclared_overloads(name, live))
+        return _FunctionChange(
+            name, arguments, statement, strays, bool(strays), bool(strays)
+        )
+    if function_shape(same[0]["definition"]) == declared.shape:
+        return None
+    return _FunctionChange(
+        name,
+        arguments,
+        statement,
+        tuple(same),
+        rebuild=not declared.replaces,
+        rebuild_back=not (declared.replaces and declared.restores),
+    )
+
+
 def changed_routines(model: dict, table: str, live: LiveSchema) -> list[Operation]:
-    """Entries whose function or trigger exists by name with another body,
-    then every trigger that exists and does not fire (:func:`disabled_triggers`)."""
+    """Entries whose function or trigger exists by name with another
+    definition, then every trigger that exists and does not fire
+    (:func:`disabled_triggers`). Raises ``SchemaPlanRefused`` for a function
+    that has to be dropped under something that cannot be made again."""
     live_triggers = (live.trigger_definitions or {}).get(table, {})
     spelled = (live.declared_trigger_definitions or {}).get(table, {})
     operations: list[Operation] = []
     present = live.objects_on(table)
     for routine in declared_routines(model):
-        # An entry with an object still MISSING is ``missing_indexes``' create,
-        # which runs the same ``up``. Planned here as well, the entry ran
-        # twice, and a plain ``CREATE TRIGGER`` in it failed the second run
-        # on "already exists" with the plan half applied.
         created = created_objects(routine["up"])
-        if created is None or not created <= present:
+        if created is None:
             continue
-        differing: list[str] = []
-        reverses: list[str | None] = []
-        for (name, body, language), statement in zip(
-            routine["functions"], routine["function_statements"], strict=True
-        ):
-            candidates = (live.function_definitions or {}).get(name) or []
-            if not candidates or _same_function(
-                candidates,
-                body,
-                language,
-                (live.declared_function_definitions or {}).get(_flat(statement)),
-            ):
-                continue
-            differing.append(f"function {name}()")
-            reverses.append(candidates[0]["definition"] if len(candidates) == 1 else None)
-        trigger_changed = False
+        missing = created - present
+        changes = [
+            change
+            for (name, body, language), statement in zip(
+                routine["functions"], routine["function_statements"], strict=True
+            )
+            if name not in missing
+            and (change := _function_change(name, body, language, statement, live))
+        ]
+        triggers = []
         for name, _statement in routine["triggers"]:
             current, wanted = live_triggers.get(name), spelled.get(name)
-            if not current or not wanted or trigger_shape(current, table) == wanted:
-                continue
-            trigger_changed = True
-            differing.append(f"trigger {name}")
-            reverses.append(f'DROP TRIGGER IF EXISTS "{name}" ON "{table}"; {current}')
-        if not differing:
-            continue
-        operations.append(
-            Operation(
-                kind="replace_routine",
-                table=table,
-                key=f"{table}:{routine['label']}:definition",
-                forward_sql=_forward(routine["up"]),
-                reverse_sql=None if None in reverses else "; ".join(reverses),
-                safety=LOCKING if trigger_changed else ADDITIVE,
-                reason=(
-                    f"{', '.join(differing)} in the database runs a different "
-                    "definition than the model declares"
-                ),
-                notes=(
-                    "the reverse is the server's own text of the previous definition",
-                ),
+            if current and wanted and trigger_shape(current, table) != wanted:
+                triggers.append((name, current))
+        # Nothing changed: what is missing is ``missing_indexes``' create.
+        if changes or triggers:
+            operations.append(
+                _routine_operation(routine, table, live, changes, triggers, missing)
             )
-        )
     return operations + disabled_triggers(model, table, live)
 
 
-def _same_function(
-    candidates: list[dict], body: str, language: str, spelled: str | None
-) -> bool:
-    """Whether a live overload is the declared function.
+def absorb_creates(operations: list[Operation]) -> list[Operation]:
+    """Each entry planned once: the routine operation that runs an entry's
+    ``up`` takes the place of the create of its missing half.
 
-    ``spelled`` is the declaration as the server spells it
-    (:func:`read_named_ddl`): then the whole definition is compared, so
-    SECURITY DEFINER / INVOKER, ``SET search_path``, volatility, strictness,
-    parallel safety and the result type count, not the body alone. Without
-    it (the probe could not build the declaration) only the body and the
-    language can be compared.
+    Both run the same ``up``. Planned beside each other, a plain ``CREATE
+    TRIGGER`` failed the second run on "already exists" with the plan half
+    applied. The create is not simply left out: its lock class, its preflight
+    and its notes hold for the operation that now does its work.
     """
-    if spelled is not None:
-        return any(function_shape(c["definition"]) == spelled for c in candidates)
-    return any(
-        c["source"] == body and (not language or c["language"] == language)
-        for c in candidates
-    )
-
-
-#: How a trigger that does not fire was switched off, as the reverse spells it.
-_SWITCHED_OFF = {"D": "DISABLE TRIGGER", "R": "ENABLE REPLICA TRIGGER"}
-
-
-def disabled_triggers(model: dict, table: str, live: LiveSchema) -> list[Operation]:
-    """Declared triggers — and FOREIGN KEY enforcement triggers — that exist
-    on ``table`` but do not fire.
-
-    ``DISABLE TRIGGER audit_log_immutable`` turns the append-only audit trail
-    into an editable table while name and body still match the model, so the
-    state itself is compared. Every model trigger is created to fire in
-    ``origin`` mode; ``replica`` mode fires only under logical replication
-    apply, which is "off" for every application write.
-
-    A partitioned table's trigger is off wherever one of its copies is: on
-    the table itself or on a partition (:func:`read_named_ddl` keys both
-    under the table). Exactly those copies are switched, each with ``ALTER
-    TABLE ONLY``: on a partitioned table a plain ``ENABLE`` / ``DISABLE``
-    recurses into every partition, so the reverse would switch off copies
-    that were never off.
-    """
-    switched_off = (live.disabled_triggers or {}).get(table, {})
-    if not switched_off:
-        return []
-    declared = {
-        name for routine in declared_routines(model) for name, _ in routine["triggers"]
-    }
-    partitioned = table in (live.partitioning or {})
-    operations: list[Operation] = []
-    keys: dict[str, list[tuple[str, str, str]]] = {}
-    shapes: dict[str, tuple[str | None, str | None]] = {}
-    for name, (copies, constraint, constrained, definition) in sorted(
-        switched_off.items()
-    ):
-        if constraint is not None:
-            keys.setdefault(constraint, []).extend(copies)
-            shapes[constraint] = (constrained, definition)
-            continue
-        if name not in declared:
-            continue
-        operations.append(
-            Operation(
-                kind="enable_trigger",
-                table=table,
-                key=f"{table}:{name}:enable",
-                forward_sql=_switch(table, copies, partitioned, enable=True),
-                reverse_sql=_switch(table, copies, partitioned, enable=False),
-                safety=LOCKING,
-                reason=(
-                    f"trigger {name} is {_off(copies[0][2])}"
-                    f"{_where(table, copies)} in the database"
-                ),
-                notes=(
-                    "rows written while it was off were never checked by it; "
-                    "enabling it does not re-check them",
-                ),
+    creates = {op.key: op for op in operations if op.kind == "create_index"}
+    absorbed: set[str] = set()
+    result: list[Operation] = []
+    for op in operations:
+        entry = op.key.removesuffix(":definition")
+        create = creates.get(entry) if op.kind in _ROUTINE_KINDS else None
+        if create is not None:
+            absorbed.add(entry)
+            op = replace(
+                op,
+                safety=max(op.safety, create.safety, key=SAFETY_ORDER.__getitem__),
+                preflight_sql=create.preflight_sql,
+                preflight_failure=create.preflight_failure,
+                notes=(*op.notes, *create.notes),
             )
-        )
-    for constraint, members in sorted(keys.items()):
-        operations.append(
-            _enforce_foreign_key(
-                table, constraint, members, *shapes[constraint], partitioned=partitioned
-            )
-        )
-    return operations
+        result.append(op)
+    return [op for op in result if op.kind != "create_index" or op.key not in absorbed]
 
 
-def _off(state: str) -> str:
-    return "DISABLED" if state == "D" else "replica-only"
+#: The operations that run an entry again because something in it changed.
+_ROUTINE_KINDS = frozenset({"replace_routine", "recreate_routine"})
 
 
-def _relations(copies) -> list[str]:
-    return sorted({relation for relation, _, _ in copies})
-
-
-def _where(table: str, copies) -> str:
-    """`` on <partition>, ...`` when a copy that is off is not ``table``'s own."""
-    relations = _relations(copies)
-    return "" if relations == [table] else f" on {', '.join(relations)}"
-
-
-def _switch(table: str, copies, partitioned: bool, *, enable: bool) -> str:
-    """``ALTER TABLE`` statements switching exactly ``copies`` on, or back to
-    the state each was in. ``ONLY`` whenever a partition tree is involved,
-    because a partitioned table's ``ENABLE`` / ``DISABLE`` recurses."""
-    only = partitioned or any(relation != table for relation, _, _ in copies)
-    clauses: dict[str, list[str]] = {}
-    for relation, trigger, state in sorted(copies):
-        verb = "ENABLE TRIGGER" if enable else _SWITCHED_OFF.get(state, "DISABLE TRIGGER")
-        clauses.setdefault(relation, []).append(f'{verb} "{trigger}"')
-    return "; ".join(
-        f'ALTER TABLE {"ONLY " if only else ""}"{relation}" ' + ", ".join(switches)
-        for relation, switches in clauses.items()
-    )
-
-
-def _enforce_foreign_key(
+def _routine_operation(
+    routine: dict,
     table: str,
-    constraint: str,
-    members: list[tuple[str, str, str]],
-    constrained: str | None,
-    definition: str | None,
-    *,
-    partitioned: bool = False,
+    live: LiveSchema,
+    changes: list[_FunctionChange],
+    triggers: list[tuple[str, str]],
+    missing: set[str],
 ) -> Operation:
-    """One operation per FOREIGN KEY whose internal triggers on ``table`` are off.
+    """The one operation that brings an entry's functions and triggers to
+    their declaration and creates what of it is ``missing``."""
+    rebuilt = [change for change in changes if change.rebuild]
+    for change in rebuilt:
+        if change.unmakeable:
+            raise SchemaPlanRefused(
+                f"{table}:{routine['label']} — function {change.name}() changes its "
+                f"arguments or its result, so it has to be dropped and created "
+                f"again, and {', '.join(change.unmakeable)} depends on it: that is "
+                f"data or a scan, not a statement the planner can drop and make "
+                f"again. Declare the new function under a new name, move what uses "
+                f"it, then remove the old one"
+            )
+    created = created_objects(routine["up"]) or set()
+    dependants = merged(change.dependants for change in rebuilt)
+    forward = _forward(routine["up"])
+    if rebuilt:
 
-    Keyed by the CONSTRAINT, not by ``RI_ConstraintTrigger_c_<oid>``: those
-    names are OIDs, so a rehearsal clone (``pg_dump`` recreates the key with
-    fresh, ENABLED triggers) derived a different plan and every rehearsal of
-    it failed as "the database has MOVED". ``schema:plan --rehearse`` leaves
-    this kind out of the clone's artifact for the same reason it leaves owed
-    backfills out: the clone cannot owe it.
+        def created_here(d) -> bool:
+            return d.name in created and d.table in (None, table)
 
-    Postgres keeps such a key marked VALID while it enforced nothing, and
-    switching its triggers back on re-checks nothing. Rows written meanwhile
-    (a membership pointing at a deleted workspace) would then sit under a key
-    every gate calls enforced, so the preflight refuses until they are
-    repaired — the same question ``VALIDATE CONSTRAINT`` asks of a new key.
-    """
-    names = [name for _, name, _ in sorted(members)]
-    parsed = _parsed_foreign_key(definition or "") if constrained else None
+        renewed = [pair for change in rebuilt for pair in change.renewed()]
+        comes_back = {change.name for change in rebuilt} | {
+            d.name for d in dependants if d.kind == "function" and created_here(d)
+        }
+        ends = sorted(
+            {
+                statement_end(forward, creation.start)
+                for creation in creations(forward)
+                if creation.kind == "function" and creation.name in comes_back
+            }
+        )
+        forward = rebuild_sql(
+            renewed,
+            [f"DROP ROUTINE IF EXISTS {was}" for was, _ in renewed],
+            [forward[start:end] for start, end in pairwise([0, *ends])],
+            dependants,
+            created_here,
+            forward[ends[-1] :],
+        )
+    added = [change for change in changes if not change.was]
+    relations = sorted({d.table or d.name for d in dependants if d.kind != "function"})
+    what = [f"function {change.name}()" for change in changes if change.was]
+    what += [f"trigger {name}" for name, _ in triggers]
+    why, notes = [], []
+    if what:
+        why.append(
+            f"{', '.join(what)} in the database runs a different definition than the "
+            "model declares"
+        )
+        notes.append("the reverse is the server's own text of the previous definition")
+    if rebuilt:
+        why.append(
+            f"CREATE OR REPLACE cannot change the arguments or the result of "
+            f"{', '.join(change.name for change in rebuilt)}"
+        )
+        notes.append(
+            "dropped and created again in one transaction, its owner, grants and "
+            "comment kept"
+            + (
+                f"; made again with it: {', '.join(d.description for d in dependants)}"
+                if dependants
+                else ""
+            )
+        )
+    if added:
+        why.append(
+            f"the declared overload of {', '.join(change.name for change in added)} "
+            "is missing beside the ones there"
+        )
+        notes.append("the reverse drops the new overload and leaves the others")
+    if missing:
+        names = ", ".join(sorted(missing))
+        why.append(f"{names} of the same entry is absent from the database")
+        notes.append(f"creates {names} too, and the reverse drops it again")
     return Operation(
-        kind="enforce_foreign_key",
+        kind="recreate_routine" if rebuilt or added else "replace_routine",
         table=table,
-        key=f"{table}:{constraint}:enforce",
-        forward_sql=_switch(table, members, partitioned, enable=True),
-        reverse_sql=_switch(table, members, partitioned, enable=False),
-        safety=LOCKING,
-        reason=(
-            f"FOREIGN KEY {constraint} is not enforced: its trigger(s) on "
-            f"{', '.join(_relations(members))} "
-            f"({', '.join(names)}) are {_off(members[0][2])} in the database"
-        ),
-        preflight_sql=_foreign_key_preflight(constrained, parsed) if parsed else None,
-        preflight_failure=(
-            f"{constrained} holds rows with no {parsed['on']} parent for {constraint}, "
-            "written while the key was off — repair them first: switching the key "
-            "back on does not re-check rows, and Postgres still calls it VALID"
-            if parsed
-            else None
-        ),
-        notes=(
-            "a FOREIGN KEY's internal triggers can only be switched by a superuser role",
+        key=f"{table}:{routine['label']}:definition",
+        forward_sql=forward,
+        reverse_sql=_reverse(routine, table, live, changes, triggers, missing),
+        safety=LOCKING if relations or locks_table(forward) else ADDITIVE,
+        reason="; ".join(why),
+        notes=tuple(
+            [*notes, f"locks {', '.join(relations)} while they are made again"]
+            if relations
+            else notes
         ),
     )
+
+
+def _reverse(
+    routine: dict,
+    table: str,
+    live: LiveSchema,
+    changes: list[_FunctionChange],
+    triggers: list[tuple[str, str]],
+    missing: set[str],
+) -> str | None:
+    """Back to the previous definitions, without what was missing; None when
+    one of the definitions is unknown.
+
+    Everything that leaves goes first, the last created first: a new trigger
+    before the function it runs, a function before the new one its header
+    calls. Then the previous objects come back.
+    """
+    back = [change for change in changes if change.rebuild_back]
+    if any(change.unmakeable for change in back):
+        return None
+    in_place = [change for change in changes if change.was and change not in back]
+    if any(len(change.was) != 1 for change in in_place):
+        return None
+
+    up = routine["up"]
+    leaving = [change.statement for change in changes if change not in in_place]
+    respelled = {name for name, _ in triggers}
+    drops = [
+        undo_creation(creation, up, table, live)
+        for creation in reversed(creations(up))
+        if creation.object_name in missing
+        or (creation.kind == "trigger" and creation.name in respelled)
+        or (
+            creation.kind == "function"
+            and any(up.startswith(statement, creation.start) for statement in leaving)
+        )
+    ]
+    parts = [change.was[0]["definition"] for change in in_place]
+    dependants = merged(change.dependants for change in back)
+    if back:
+        parts.append(
+            rebuild_sql(
+                [(comes, was) for change in back for was, comes in change.renewed()],
+                drops,
+                [";\n".join(o["definition"] for change in back for o in change.was)],
+                dependants,
+            )
+        )
+    else:
+        parts.extend(drops)
+    remade = {d.name for d in dependants if d.kind == "trigger" and d.table == table}
+    parts.extend(current for name, current in triggers if name not in remade)
+    return "; ".join(parts)
 
 
 __all__ = [
+    "absorb_creates",
     "changed_routines",
-    "declared_routines",
-    "disabled_triggers",
-    "read_named_ddl",
-    "trigger_shape",
+    "undeclared_overloads",
 ]

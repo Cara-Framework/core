@@ -343,12 +343,8 @@ class ModelDiscoverer:
         _ModelStructureDiscovery._model_discovery_extract_model_structure
     )
     _is_model_class = _ModelStructureDiscovery._model_discovery_is_model_class
-    _literal_sql = _ModelStructureDiscovery._model_discovery_literal_sql
     _parse_fields_dict = _ModelStructureDiscovery._model_discovery_parse_fields_dict
     _parse_fields_method = _ModelStructureDiscovery._model_discovery_parse_fields_method
-    _parse_indexes_attribute = (
-        _ModelStructureDiscovery._model_discovery_parse_indexes_attribute
-    )
     _parse_model_attribute = (
         _ModelStructureDiscovery._model_discovery_parse_model_attribute
     )
@@ -357,10 +353,9 @@ class ModelDiscoverer:
     _parse_renamed_from_attribute = (
         _ModelStructureDiscovery._model_discovery_parse_renamed_from_attribute
     )
-    _parse_views_attribute = (
-        _ModelStructureDiscovery._model_discovery_parse_views_attribute
+    _parse_schema_metadata = (
+        _ModelStructureDiscovery._model_discovery_parse_schema_metadata
     )
-    _resolve_name = _ModelStructureDiscovery._model_discovery_resolve_name
     _snake_case = _ModelStructureDiscovery._model_discovery_snake_case
 
     _column_name_literal = _ModelFieldDiscovery._model_discovery_column_name_literal

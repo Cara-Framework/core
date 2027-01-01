@@ -12,6 +12,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from cara.schema.DeclaredFunction import DeclaredFunction
 from cara.schema.LivePartitions import read_partitioning, without_partitions
 from cara.schema.Vocabulary import ADD_COLUMN_RE, PSEUDO_FIELD_EXPANSIONS
 
@@ -92,7 +93,7 @@ class LiveSchema:
     invalid_indexes: dict[str, set[str]] | None = None
     #: The model's indexes as the SERVER spells them, per table and name, for
     #: the indexes the database also has (:func:`normalize_declared_indexes`).
-    #: Empty when the probe could not run — then no index is called changed.
+    #: One the server refused to build is in :attr:`uncompared_indexes`.
     declared_index_definitions: dict[str, dict[str, str]] | None = None
     #: The LIVE index definitions, built once more on the probe and read back.
     #: A stored definition re-parsed is not always the same text: the cast in
@@ -100,19 +101,29 @@ class LiveSchema:
     #: exactly what an index rebuilt by ``ALTER COLUMN TYPE`` or restored from
     #: a dump stores. Both sides are compared at that fixpoint.
     respelled_index_definitions: dict[str, dict[str, str]] | None = None
+    #: Declared indexes the server would not build on the probe, per table and
+    #: name, with its reason. Present by name and compared with nothing, so
+    #: both gates report them: left out silently, a changed predicate read clean.
+    uncompared_indexes: dict[str, dict[str, str]] | None = None
     #: Explicit per-column statistics targets (``ALTER COLUMN ... SET
     #: STATISTICS n``), per table and column. A target of 0 counts only while
     #: no sample of the column remains: ANALYZE at target 0 skips the column
     #: but keeps the sample it took before, which still steers the planner.
     column_statistics: dict[str, dict[str, int]] | None = None
+    #: Statistics objects (``CREATE STATISTICS``), per table: names. The name says
+    #: the object exists; one over another expression takes another name.
+    extended_statistics: dict[str, set[str]] | None = None
     #: Trigger and function BODIES (``cara.schema.NamedDdlBodies``): a name
     #: says the object exists, only its definition says what it still does.
     trigger_definitions: dict[str, dict[str, str]] | None = None
     declared_trigger_definitions: dict[str, dict[str, str]] | None = None
+    #: Per name, one entry per overload: source, language, kind, argument
+    #: types, definition and what depends on it, in the order it is dropped
+    #: (:class:`cara.schema.Dependant.Dependant`). An extension's functions are left out.
     function_definitions: dict[str, list[dict]] | None = None
-    #: The model's functions as the server spells them (``pg_get_functiondef``
-    #: of a ``pg_temp`` probe), keyed by the declared statement, flattened.
-    declared_function_definitions: dict[str, str] | None = None
+    #: The model's functions as the server spells them on a ``pg_temp`` probe,
+    #: keyed by the declared statement, flattened.
+    declared_function_definitions: dict[str, DeclaredFunction] | None = None
     #: Triggers that exist but do not fire (``pg_trigger.tgenabled`` 'D' or
     #: 'R'), per ROOT table of a partition tree and root trigger name:
     #: name -> (((relation, trigger name on it, state), ...) for every copy
@@ -150,7 +161,9 @@ class LiveSchema:
             ("invalid_indexes", {}),
             ("declared_index_definitions", {}),
             ("respelled_index_definitions", {}),
+            ("uncompared_indexes", {}),
             ("column_statistics", {}),
+            ("extended_statistics", {}),
             ("trigger_definitions", {}),
             ("declared_trigger_definitions", {}),
             ("function_definitions", {}),
@@ -199,6 +212,10 @@ class LiveSchema:
             | {
                 f"statistics:{column}={target}"
                 for column, target in self.column_statistics.get(table, {}).items()
+            }
+            | {
+                f"statistics_object:{name}"
+                for name in self.extended_statistics.get(table, set())
             }
         )
 
@@ -398,6 +415,19 @@ def introspect(live_schema, schema_name: str | None = None) -> LiveSchema:
             row["target"]
         )
 
+    extended_statistics: dict[str, set[str]] = {}
+    for row in (
+        run(
+            "SELECT c.relname AS table_name, s.stxname AS name "
+            "FROM pg_statistic_ext s "
+            "JOIN pg_class c ON c.oid = s.stxrelid "
+            "JOIN pg_namespace n ON n.oid = c.relnamespace "
+            f"WHERE n.nspname = '{sql_literal(target)}'"
+        )
+        or []
+    ):
+        extended_statistics.setdefault(row["table_name"], set()).add(row["name"])
+
     live = LiveSchema(
         tables=tables,
         checks=checks,
@@ -413,6 +443,7 @@ def introspect(live_schema, schema_name: str | None = None) -> LiveSchema:
         index_definitions=index_definitions,
         invalid_indexes=invalid_indexes,
         column_statistics=column_statistics,
+        extended_statistics=extended_statistics,
     )
     return without_partitions(live, read_partitioning(run, sql_literal(target)))
 
@@ -425,6 +456,46 @@ _NOT_VALID = re.compile(r"\s+NOT VALID\s*$")
 def constraint_body(definition: str | None) -> str:
     """A constraint definition without its NOT VALID suffix — what it asserts."""
     return _NOT_VALID.sub("", str(definition or "")).strip()
+
+
+def declared_renames(model: dict, columns) -> dict[str, str]:
+    """``{new: old}`` for the renames a model declares that a table holding
+    ``columns`` still owes: the old name there, the new one not."""
+    return {
+        str(new): str(old)
+        for new, old in (model.get("renamed_from") or {}).items()
+        if str(old) in columns and str(new) not in columns
+    }
+
+
+def missing_columns(model: dict, columns) -> set[str]:
+    """Declared columns a table holding ``columns`` lacks once its renames ran.
+
+    A name a rename takes away and the model declares again is a NEW column:
+    the live one of that name is the renamed one. A target another rename
+    still waits for (its old name live, its new one not free yet) is left to
+    that rename, which the next plan runs; added here it would be empty and
+    the old column's rows would never get their name.
+    """
+    renames = declared_renames(model, columns)
+    held = (set(columns) - set(renames.values())) | {
+        str(new)
+        for new, old in (model.get("renamed_from") or {}).items()
+        if str(old) in columns
+    }
+    return set(declared_columns(model)) - held
+
+
+def renamed_body(body: str, renames: dict[str, str]) -> str:
+    """``body`` with each old column name spelled as its new one.
+
+    A replace's reverse runs before the rename's own reverse (rollback is
+    newest first), while the column still carries its new name.
+    """
+    for new, old in renames.items():
+        spelled = new if re.fullmatch(r"[a-z_][a-z0-9_]*", new) else f'"{new}"'
+        body = re.sub(rf'(?<![\w"])"?{re.escape(old)}"?(?![\w"])', spelled, body)
+    return body
 
 
 def declared_columns(model: dict) -> dict[str, dict]:

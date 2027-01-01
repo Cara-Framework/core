@@ -60,7 +60,7 @@ class PostgresRowCursor(_Cursor):
 
     def fetchone(self) -> dict[str, Any] | None:
         row = super().fetchone()
-        return None if row is None else dict(zip(self._names(), row))
+        return None if row is None else dict(zip(self._names(), row, strict=True))
 
     def fetchmany(self, size: int | None = None) -> list[dict[str, Any]]:
         rows = super().fetchmany() if size is None else super().fetchmany(size)
@@ -81,13 +81,13 @@ class PostgresRowCursor(_Cursor):
                 return
             if names is None:
                 names = self._names()
-            yield dict(zip(names, row))
+            yield dict(zip(names, row, strict=True))
 
     def _rows(self, rows: list[tuple]) -> list[dict[str, Any]]:
         if not rows:
             return []
         names = self._names()
-        return [dict(zip(names, row)) for row in rows]
+        return [dict(zip(names, row, strict=True)) for row in rows]
 
 
 __all__ = ["PostgresRowCursor"]

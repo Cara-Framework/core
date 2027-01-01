@@ -113,6 +113,21 @@ def test_a_success_releases_its_slot(env) -> None:
     assert _admitted(env.tracker, fourth, "203.0.113.2")
 
 
+def test_a_released_attempt_frees_its_slot_and_forgives_nothing(env) -> None:
+    env.settings["security.login_account_lock_failures"] = 2
+    miss, password, blocked = (_Request() for _ in range(3))
+    assert _admitted(env.tracker, miss, "203.0.113.1")
+    _in(miss, env.tracker.record_failure, _OWNER, "203.0.113.1")
+    assert _admitted(env.tracker, password, "203.0.113.1")
+    assert not _admitted(env.tracker, blocked, "203.0.113.2")
+
+    _in(password, env.tracker.release_attempt, _OWNER)
+
+    digest = env.tracker.identifier_digest(_OWNER)
+    assert env.lockouts.rows[digest]["failures"] == 1
+    assert _admitted(env.tracker, blocked, "203.0.113.2")
+
+
 def test_a_failure_turns_its_slot_into_a_counted_failure(env) -> None:
     env.settings["security.login_account_lock_failures"] = 3
     first, second, third, fourth = (_Request() for _ in range(4))

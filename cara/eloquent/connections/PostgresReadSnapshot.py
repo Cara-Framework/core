@@ -24,7 +24,8 @@ PostgreSQL creates no table in a ``READ ONLY`` transaction, and a
 transaction cannot leave read-only after its first query. So a session that
 must build is REOPENED, in the one round trip that builds: ``ROLLBACK`` (a
 read-only transaction holds nothing to lose), ``BEGIN … REPEATABLE READ``
-importing the SAME snapshot (the holder keeps it importable), the build,
+importing the SAME snapshot (the holder keeps it importable; between the two
+the session makes its temporary schema, below), the build,
 then ``SAVEPOINT`` + ``SET LOCAL transaction_read_only = on``. Every
 statement the application runs on that session runs inside that savepoint,
 where the database refuses a write (SQLSTATE 25006) and refuses turning
@@ -36,6 +37,15 @@ which the session can write is the framework's own build, inside one
 ``execute``: it either ends guarded or aborts the transaction, and an
 aborted session is ended, never used. A session that never builds stays the
 ``READ ONLY`` transaction it was opened as.
+
+THE TEMPORARY SCHEMA STAYS. A session's first temporary table also makes the
+session's temporary schema, which joins its search path, and a session whose
+search path moved plans every kept statement and every PL/pgSQL function
+again. Made inside the build's transaction, the schema went with the
+``ROLLBACK``, so each block moved the path there and back: a product at a past
+instant paid 110 ms of planning, and so did whatever that connection ran next
+(2026-12-25, functions over a log of 64 partitions). So the schema, and nothing
+in it, is committed before the first build; the path never moves again.
 
 The built table takes the LOOKUP KEYS of the table it stands for, read from
 the catalog (the deployed schema is the models' — ``schema:check``), once
@@ -61,7 +71,14 @@ _BEGIN = "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
 _IN_TRANSACTION = "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
 #: The savepoint every application statement of a building session runs in.
 _GUARD = "cara_read_only"
-_REOPEN = "ROLLBACK; BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ"
+_REOPEN = "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ"
+#: Give the session its temporary schema, COMMITTED, once in its life. See "The
+#: temporary schema stays" above.
+_TEMP_SCHEMA = """ROLLBACK; BEGIN; DO $$ BEGIN
+    IF pg_my_temp_schema() = 0 THEN
+        CREATE TEMPORARY TABLE cara_temp_schema () ON COMMIT DROP;
+    END IF;
+END $$; COMMIT"""
 _UNGUARD = f"ROLLBACK TO SAVEPOINT {_GUARD}; RELEASE SAVEPOINT {_GUARD}"
 _GUARDED = f"SAVEPOINT {_GUARD}; SET LOCAL transaction_read_only = on"
 #: The key columns of every valid whole-table plain-column btree index of a
@@ -147,7 +164,9 @@ def build_relations(
             keys = lookup_keys(_indexes_of(connection, cursor, name), bound)
             builds.extend(_build(table, sql, keys))
         opened = (
-            _UNGUARD if reopened else f"{_REOPEN}; SET TRANSACTION SNAPSHOT '{exported}'"
+            _UNGUARD
+            if reopened
+            else f"{_TEMP_SCHEMA}; {_REOPEN}; SET TRANSACTION SNAPSHOT '{exported}'"
         )
         cursor.execute("; ".join([opened, *builds, _GUARDED]))
     finally:

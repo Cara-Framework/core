@@ -12,6 +12,7 @@ lease back when the worker is forced to exit.
 
 from __future__ import annotations
 
+import asyncio
 import contextvars
 import sys
 import threading
@@ -237,3 +238,72 @@ def test_release_all_is_bounded_and_survives_a_failing_release():
 def test_a_lease_needs_a_positive_length(lease):
     with pytest.raises(ValueError):
         LeaseHeartbeat("lease:e", lease_seconds=lease, renew=lambda: True)
+
+
+# ── a run that awaits nothing ─────────────────────────────────────────────
+
+
+def _lost(name: str) -> LeaseHeartbeat:
+    return LeaseHeartbeat(name, lease_seconds=60, renew=lambda: False)
+
+
+def test_synchronous_work_stops_between_two_units_once_its_lease_is_lost():
+    """An hour's import is one synchronous call: the fence's cancel waited for its
+    end while the worker the lease went to ran the same import beside it."""
+    heartbeat, units = _lost("lease:sync"), []
+
+    async def run():
+        heartbeat.fence_current_task()
+        try:
+            for unit in range(4):
+                LeaseHeartbeat.stop_if_fenced()
+                units.append(unit)
+                if unit == 1:
+                    heartbeat._lose("is no longer held by this run")
+        except asyncio.CancelledError:
+            assert heartbeat.fenced
+            assert asyncio.current_task().uncancel() == 0  # the holder's own check
+            heartbeat.unfence()
+            await asyncio.sleep(0)  # no second cancel follows it
+            return "stopped"
+
+    assert asyncio.run(run()) == "stopped"
+    assert units == [0, 1]
+
+
+def test_work_outside_the_lost_lease_goes_on():
+    heartbeat = _lost("lease:other")
+
+    async def run():
+        async def fenced():
+            heartbeat.fence_current_task()
+            heartbeat._lose("is no longer held by this run")
+            LeaseHeartbeat.stop_if_fenced()
+
+        task = asyncio.create_task(fenced())
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        LeaseHeartbeat.stop_if_fenced()  # this task is another run's
+        heartbeat.unfence()
+
+    asyncio.run(run())
+    LeaseHeartbeat.stop_if_fenced()  # no task at all
+
+
+def test_the_outermost_lost_lease_takes_the_stop():
+    """Both leases of a run are gone: its delivery is another worker's, so the run
+    ends as a cancellation, never as an outcome the inner holder settles."""
+    outer, inner = _lost("lease:delivery"), _lost("lease:job")
+
+    async def run():
+        outer.fence_current_task()
+        inner.fence_current_task()
+        outer._lose("is no longer held by this run")
+        inner._lose("is no longer held by this run")
+        with pytest.raises(asyncio.CancelledError):
+            LeaseHeartbeat.stop_if_fenced()
+        inner.unfence()
+        outer.unfence()
+
+    asyncio.run(run())
+    assert (outer.fenced, inner.fenced) == (True, False)

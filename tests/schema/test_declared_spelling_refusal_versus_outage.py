@@ -7,7 +7,10 @@ had gone away read the same — the declaration was left unspelled, which is
 never called changed — so an outage mid-``schema:check`` reported "nothing
 drifted". Now only ``QueryException`` (a refused statement) is caught and
 logged; ``DatabaseUnavailableException`` propagates, and the probe's
-connection is still released.
+connection is still released, its transaction rolled back.
+
+A refused INDEX declaration is not silent either (2026-12-29): the server's
+reason is kept, and both gates report the index as compared with nothing.
 """
 
 from __future__ import annotations
@@ -45,8 +48,18 @@ class _Connection:
         self.fail_on = fail_on
         self.error = error
         self.statements: list[str] = []
+        self.level = 0
+
+    def begin(self):
+        self.level += 1
+
+    def commit(self):
+        self.level -= 1
+
+    rollback = commit
 
     def query(self, sql: str, _params):
+        assert self.level, "outside a transaction the session is handed back"
         self.statements.append(sql)
         if sql.startswith(self.fail_on):
             raise self.error
@@ -103,7 +116,10 @@ def test_a_refused_temp_table_is_logged_and_leaves_nothing_spelled(run, caplog) 
         result, released = run(connection)
 
     assert not (result.declared_check_definitions or result.declared_index_definitions)
-    assert released == [connection]
+    assert result.uncompared_indexes == (
+        {TABLE: {"orders_a_index": "permission denied"}} if run is _indexes else {}
+    )
+    assert released == [connection] and connection.level == 0
     assert any(
         r.levelno == logging.WARNING and "refused" in r.getMessage()
         for r in caplog.records
@@ -121,8 +137,11 @@ def test_a_refused_declaration_is_logged_and_left_unspelled(
     connection = _Connection(statement, QueryException("syntax error"))
 
     with caplog.at_level(logging.DEBUG, logger="cara.schema"):
-        run(connection)
+        result, _ = run(connection)
 
+    assert result.uncompared_indexes == (
+        {TABLE: {"orders_a_index": "syntax error"}} if run is _indexes else {}
+    )
     assert any(
         r.levelno == logging.DEBUG and "could not" in r.getMessage()
         for r in caplog.records
@@ -153,3 +172,4 @@ def test_a_lost_database_propagates_instead_of_reading_clean(run, statement) -> 
                 introspector, _live(), {TABLE: [("orders_a_index", False, ' ("a")')]}
             )
     assert released == [connection], "the probe connection still goes back"
+    assert connection.level == 0, "and outside any transaction"

@@ -8,18 +8,21 @@ directory.
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import os
 import shutil
 import stat
 import uuid
+from collections.abc import Iterable, Iterator
 from pathlib import Path, PurePosixPath
+from typing import BinaryIO
 
 from cara.exceptions import (
     KeyNotFoundException,
     StorageConfigurationException,
     StorageException,
 )
-from cara.storage.contracts import StorageContract
+from cara.storage.contracts import StorageContract, StoredEntry
 
 
 class FileDriver(StorageContract):
@@ -33,6 +36,9 @@ class FileDriver(StorageContract):
     """
 
     driver_name = "file"
+
+    #: A sibling being written, before it takes its key's name.
+    _TMP_PREFIX = ".tmp-"
 
     def __init__(self, base_directory: str):
         if not base_directory or not isinstance(base_directory, str):
@@ -58,13 +64,31 @@ class FileDriver(StorageContract):
         back mid-rewrite and cached upstream), and a write that failed
         left the key empty instead of unchanged.
         """
+        self.put_chunks(key, (data,))
+
+    def put_chunks(self, key: str, chunks: Iterable[bytes]) -> None:
+        """``put`` for bytes that arrive in pieces, never held together. An
+        error ``chunks`` raises itself is the caller's: it propagates as it is,
+        with the key unchanged."""
         file_path = self._file_path(key)
         directory = os.path.dirname(file_path)
-        tmp_path = os.path.join(directory, f".tmp-{os.getpid()}-{uuid.uuid4().hex}")
+        tmp_path = os.path.join(
+            directory, f"{self._TMP_PREFIX}{os.getpid()}-{uuid.uuid4().hex}"
+        )
+        source_error: Exception | None = None
         try:
             fd = self._create_in(directory, tmp_path)
             with os.fdopen(fd, "wb") as f:
-                f.write(data)
+                pieces = iter(chunks)
+                while True:
+                    try:
+                        piece = next(pieces, None)
+                    except Exception as e:
+                        source_error = e
+                        raise
+                    if piece is None:
+                        break
+                    f.write(piece)
             # An overwrite keeps the permissions the key already had.
             with contextlib.suppress(OSError):
                 os.chmod(tmp_path, stat.S_IMODE(os.stat(file_path).st_mode))
@@ -72,7 +96,84 @@ class FileDriver(StorageContract):
         except Exception as e:
             with contextlib.suppress(OSError):
                 os.remove(tmp_path)
+            if source_error is not None:
+                raise
             raise StorageException(f"Failed to write data for key '{key}': {e}") from e
+
+    def append(self, key: str, data: bytes, *, offset: int, create: bool = False) -> int:
+        """Write ``data`` at ``offset``; the object's size afterwards. The object
+        has to be there, unless ``create`` opens it with its first part.
+
+        One writer at a time (``flock``), and the size is read under the lock,
+        so a part sent twice, or by two requests at once, lands once. A write
+        cut short is finished by the same part sent again: it starts at the
+        same ``offset``, over whatever landed.
+        """
+        if offset < 0:
+            raise StorageException("An append offset must not be negative.")
+        file_path = self._file_path(key)
+        create = create and offset == 0
+        flags = os.O_RDWR | (os.O_CREAT if create else 0)
+        try:
+            if create:
+                os.makedirs(os.path.dirname(file_path), exist_ok=True)
+            with os.fdopen(os.open(file_path, flags, 0o666), "r+b") as f:
+                fcntl.flock(f, fcntl.LOCK_EX)
+                size = os.fstat(f.fileno()).st_size
+                if size < offset or size >= offset + len(data):
+                    return size
+                f.seek(offset)
+                f.write(data)
+                f.flush()
+                return os.fstat(f.fileno()).st_size
+        except self._ABSENT as e:
+            raise KeyNotFoundException(f"Key '{key}' not found in storage.") from e
+        except Exception as e:
+            raise StorageException(f"Failed to append to key '{key}': {e}") from e
+
+    def move(self, source: str, target: str) -> None:
+        """Rename one object over another key, in one step."""
+        source_path, target_path = self._file_path(source), self._file_path(target)
+        try:
+            os.makedirs(os.path.dirname(target_path), exist_ok=True)
+            os.replace(source_path, target_path)
+        except self._ABSENT as e:
+            raise KeyNotFoundException(f"Key '{source}' not found in storage.") from e
+        except Exception as e:
+            raise StorageException(f"Failed to move key '{source}': {e}") from e
+        self._prune_empty_parents(os.path.dirname(source_path))
+
+    def entries(self, prefix: str) -> Iterator[StoredEntry]:
+        """Every object below ``prefix``, unordered. A write in progress is not
+        an object yet, and one deleted during the walk is left out."""
+        return self._files(prefix, being_written=False)
+
+    def drop_cut_short(self, prefix: str, before: float) -> int:
+        """Delete the temp files ``put_chunks`` left below ``prefix`` when its
+        process was killed: no code of that process ran to remove them, and
+        :meth:`entries` never names them."""
+        left = [
+            entry.key
+            for entry in self._files(prefix, being_written=True)
+            if entry.modified_at < before
+        ]
+        return sum(1 for key in left if self.delete(key))
+
+    def _files(self, prefix: str, *, being_written: bool) -> Iterator[StoredEntry]:
+        """The objects below ``prefix``, or the writes that are none yet."""
+        root = Path(self.base_dir).resolve()
+        for directory, _names, files in os.walk(self._file_path(prefix)):
+            for name in files:
+                if name.startswith(self._TMP_PREFIX) is not being_written:
+                    continue
+                path = Path(directory, name)
+                try:
+                    found = path.stat()
+                except self._ABSENT:
+                    continue
+                yield StoredEntry(
+                    path.relative_to(root).as_posix(), found.st_size, found.st_mtime
+                )
 
     @staticmethod
     def _create_in(directory: str, path: str) -> int:
@@ -106,6 +207,17 @@ class FileDriver(StorageContract):
         try:
             with open(file_path, "rb") as f:
                 return f.read()
+        except self._ABSENT as e:
+            raise KeyNotFoundException(f"Key '{key}' not found in storage.") from e
+        except Exception as e:
+            raise StorageException(f"Failed to read data for key '{key}': {e}") from e
+
+    def open(self, key: str) -> BinaryIO:
+        """The object under ``key`` as an open file; deleted meanwhile, the
+        reader still reads it to its end. The caller closes it."""
+        file_path = self._file_path(key)
+        try:
+            return open(file_path, "rb")
         except self._ABSENT as e:
             raise KeyNotFoundException(f"Key '{key}' not found in storage.") from e
         except Exception as e:

@@ -40,6 +40,7 @@ from cara.schema import (
     Operation,
     changed_checks,
     changed_routines,
+    plan,
     sort_operations,
 )
 
@@ -350,7 +351,7 @@ _OLD_DEFINITION = (
 
 def _guard_live(source: str, triggers=("audit_log_immutable",)) -> LiveSchema:
     return LiveSchema(
-        tables={"audit_log": {"id": {"data_type": "bigint"}}},
+        tables={"audit_log": {"id": {"data_type": "bigint", "is_nullable": False}}},
         checks={},
         indexes={},
         constraint_indexes={},
@@ -384,6 +385,27 @@ def test_a_guard_function_with_the_declared_body_is_not_drift():
 
 def test_an_entry_whose_trigger_is_missing_is_created_once_not_also_replaced():
     live = _guard_live("BEGIN RETURN NEW; END", triggers=())
+
+    fields = {"id": {"type": "big_increments", "params": {}}}
+    model = {**_GUARD, "has_fields_method": True, "fields": fields}
+    operations, refusals, _ = plan([model], live)
+
+    assert refusals == []
+    (operation,) = [o for o in operations if "CREATE TRIGGER" in o.forward_sql]
+    assert operation.kind == "replace_routine"
+    assert operation.safety == LOCKING  # it creates the trigger
+    # The trigger goes, the function gets its old body back.
+    assert "RETURN NEW" in operation.reverse_sql
+    assert (
+        'DROP TRIGGER IF EXISTS "audit_log_immutable" ON "audit_log"'
+        in operation.reverse_sql
+    )
+
+
+def test_an_entry_with_nothing_changed_and_its_trigger_missing_is_only_a_create():
+    live = _guard_live(
+        "BEGIN RAISE EXCEPTION 'audit_log is append-only'; END", triggers=()
+    )
 
     assert changed_routines(_GUARD, "audit_log", live) == []
 

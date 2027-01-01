@@ -7,6 +7,9 @@ declared partitions. This module answers that, once, for ``schema:check``
 (reported as drift) and ``schema:plan`` (a refusal: repartitioning an
 existing table is a rebuild, never a derivable statement).
 
+The partitions' storage PARAMETERS are the part that is a statement:
+:func:`partition_storage` derives it, and both commands read it from there.
+
 It also names the one planner limit partitioning brings: Postgres refuses
 ``CREATE INDEX CONCURRENTLY`` / ``DROP INDEX CONCURRENTLY`` on a partitioned
 parent, and the planner's index operations are built concurrently. An index
@@ -18,7 +21,9 @@ from __future__ import annotations
 
 from cara.eloquent import partitioning_from_declaration
 from cara.exceptions import PartitionDeclarationError
-from cara.schema.LiveSchema import LiveSchema
+from cara.schema.EntryStatements import runs_concurrently
+from cara.schema.LiveSchema import LiveSchema, sql_literal
+from cara.schema.Operation import ADDITIVE, Operation
 
 
 def partition_drift(model: dict, table: str, live: LiveSchema) -> list[str]:
@@ -66,6 +71,75 @@ def partition_drift(model: dict, table: str, live: LiveSchema) -> list[str]:
     return issues
 
 
+def partition_storage(model: dict, table: str, live: LiveSchema) -> list[Operation]:
+    """The one operation that gives every partition the storage parameters the
+    model declares, and takes away the ones it does not; none when they match.
+
+    A partition the declaration and the database do not share is left to
+    :func:`partition_drift`. The lock (SHARE UPDATE EXCLUSIVE) stops no reader
+    and no writer.
+    """
+    try:
+        spec = partitioning_from_declaration(model.get("partition"))
+    except PartitionDeclarationError:
+        return []
+    actual = (live.partitioning or {}).get(table)
+    if spec is None or actual is None:
+        return []
+    declared = spec.storage_options()
+    present = actual.get("storage") or {}
+    differing = {
+        child: present.get(child) or {}
+        for child in spec.children(table)
+        if child in actual["children"] and (present.get(child) or {}) != declared
+    }
+    if not differing:
+        return []
+    first, *others = differing
+    where = f"partition '{first}'"
+    if others:
+        where += f" and {len(others)} more"
+    return [
+        Operation(
+            kind="set_partition_storage",
+            table=table,
+            key=f"{table}:partition_storage",
+            forward_sql="; ".join(
+                _storage_sql(child, options, declared)
+                for child, options in differing.items()
+            ),
+            reverse_sql="; ".join(
+                _storage_sql(child, declared, options)
+                for child, options in differing.items()
+            ),
+            safety=ADDITIVE,
+            reason=(
+                f"storage parameters of {where} are {_spelled(differing[first])}, "
+                f"model declares {_spelled(declared)}"
+            ),
+            notes=("SHARE UPDATE EXCLUSIVE on each partition: nobody waits",),
+        )
+    ]
+
+
+def _storage_sql(child: str, was: dict[str, str], becomes: dict[str, str]) -> str:
+    """``ALTER TABLE`` from one partition's parameters to the others."""
+    values = ", ".join(
+        f"{name} = '{sql_literal(value)}'"
+        for name, value in becomes.items()
+        if was.get(name) != value
+    )
+    gone = ", ".join(name for name in was if name not in becomes)
+    actions = [f"SET ({values})"] if values else []
+    if gone:
+        actions.append(f"RESET ({gone})")
+    return f'ALTER TABLE "{child}" {", ".join(actions)}'
+
+
+def _spelled(options: dict[str, str]) -> str:
+    return ", ".join(f"{name}={value}" for name, value in options.items()) or "none"
+
+
 def partition_refusals(planned, live: LiveSchema, operations, refusals: list[str]):
     """The plan's operations minus what a partitioned table refuses.
 
@@ -102,12 +176,13 @@ def is_partitioned(table: str, live: LiveSchema) -> bool:
 
 def refuses_concurrent_build(table: str, forward_sql: str | None, live) -> bool:
     """A concurrent index statement on a deployed partitioned parent."""
-    return is_partitioned(table, live) and "CONCURRENTLY" in (forward_sql or "").upper()
+    return is_partitioned(table, live) and runs_concurrently(forward_sql)
 
 
 __all__ = [
     "is_partitioned",
     "partition_drift",
     "partition_refusals",
+    "partition_storage",
     "refuses_concurrent_build",
 ]

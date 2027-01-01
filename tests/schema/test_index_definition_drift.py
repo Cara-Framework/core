@@ -8,8 +8,8 @@ tenant_id)``, the database held it on ``(tenant_id, assigned_to_user_id)``,
 ``schema:verify`` — a from-zero database compared by ``schema:check`` —
 inherited the blindness.
 
-The declaration is now spelled by the SERVER (built on a session TEMP clone
-of the table and read back with ``pg_get_indexdef``) and compared to the live
+The declaration is now spelled by the SERVER (built on a TEMP copy of the
+table and read back with ``pg_get_indexdef``) and compared to the live
 index's own ``pg_get_indexdef``, so a blueprint index and a raw
 ``__indexes__`` statement are compared the same exact way.
 """
@@ -70,6 +70,7 @@ def _live(
     invalid=(),
     uniques=(),
     constraint_definitions=None,
+    uncompared=None,
 ):
     definitions = dict(definitions or {})
     return LiveSchema(
@@ -88,6 +89,7 @@ def _live(
         index_definitions={table: definitions},
         invalid_indexes={table: set(invalid)},
         declared_index_definitions={table: dict(declared or {})},
+        uncompared_indexes={table: dict(uncompared or {})},
     )
 
 
@@ -144,10 +146,34 @@ def test_the_same_definition_spelled_by_the_server_is_not_a_change():
     assert SchemaCheckCommand._diff_objects(object(), _assignee(), _TABLE, live) == []
 
 
-def test_an_index_the_probe_could_not_spell_is_never_called_changed():
-    live = _live(definitions={_NAME: _LIVE})
+_REASON = 'missing FROM-clause entry for table "message_threads"'
 
-    assert plan([_assignee()], live) == ([], [], [])
+
+def test_an_index_the_probe_could_not_spell_is_reported_not_called_clean():
+    """``sales_order_effect_awaiting_seller_idx`` (2026-12-29): the server
+    refused the declaration on the probe, and both gates read clean."""
+    live = _live(definitions={_NAME: _LIVE}, uncompared={_NAME: _REASON})
+
+    operations, refusals, notices = plan([_assignee()], live)
+
+    assert (operations, notices) == ([], [])
+    assert len(refusals) == 1 and _NAME in refusals[0] and _REASON in refusals[0]
+    issues = SchemaCheckCommand._diff_objects(object(), _assignee(), _TABLE, live)
+    assert issues == refusals
+
+
+def test_an_index_on_what_the_same_plan_creates_does_not_block_that_plan():
+    model = _assignee()
+    model["indexes"] = [
+        {"name": "trgm", "up": "CREATE EXTENSION IF NOT EXISTS pg_trgm", "down": ""}
+    ]
+    live = _live(definitions={_NAME: _LIVE}, uncompared={_NAME: _REASON})
+
+    operations, refusals, notices = plan([model], live)
+
+    assert [op.forward_sql for op in operations] == [model["indexes"][0]["up"]]
+    assert refusals == []
+    assert len(notices) == 1 and _NAME in notices[0] and "plan again" in notices[0]
 
 
 def test_a_unique_raw_index_rebuild_keeps_the_duplicate_preflight():
@@ -377,6 +403,15 @@ def _probe_schema(sent: list[str]):
     of a declaration has the array cast, every re-spelling the element cast."""
 
     class _Connection:
+        def begin(self):
+            sent.append("BEGIN")
+
+        def commit(self):
+            sent.append("COMMIT")
+
+        def rollback(self):
+            sent.append("ROLLBACK")
+
         def query(self, sql, bindings=()):
             sent.append(sql)
             if sql.startswith("SELECT pg_get_indexdef"):
@@ -431,16 +466,19 @@ def test_the_probe_compares_both_sides_at_the_server_spelling_fixpoint():
     assert plan([model], spelled) == ([], [], [])
     assert "ARRAY[('pending'" in spelled.declared_index_definitions[table][_OPEN]
     assert "ARRAY[('pending'" in spelled.respelled_index_definitions[table][_OPEN]
-    assert sent[0].startswith("CREATE TEMP TABLE")
-    assert f'(LIKE "public"."{table}")' in sent[0]
-    # The declaration, its first spelling, and the live definition — each
+    # A copy under the table's own name, in a transaction that is rolled back.
+    assert sent[:2] == [
+        "BEGIN",
+        f'CREATE TEMP TABLE "{table}" (LIKE "public"."{table}")',
+    ]
+    # The live definition, the declaration, and its first spelling — each
     # built once; a name the database lacks is not spelled at all.
     creates = [sql for sql in sent if sql.startswith("CREATE INDEX")]
     assert len(creates) == 3
-    assert creates[0].endswith(" (not_before, id) WHERE status IN ('pending', 'sending')")
-    assert "::text[]" in creates[1] and "ARRAY[('pending'" in creates[2]
+    assert creates[1].endswith(" (not_before, id) WHERE status IN ('pending', 'sending')")
+    assert "::text[]" in creates[2] and "ARRAY[('pending'" in creates[0]
     assert all("CONCURRENTLY" not in sql for sql in creates)
-    assert sent[-1].startswith("DROP TABLE IF EXISTS")
+    assert sent[-1] == "ROLLBACK"
     assert manager.released
 
 

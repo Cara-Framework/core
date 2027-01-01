@@ -45,11 +45,14 @@ account limit with an atomic counter: it is admitted only while recorded
 failures plus attempts in flight (itself included) stay within
 ``login_account_lock_failures``. ``record_failure`` turns the reservation into
 a counted failure (the failure is counted before the slot is released, so
-the attempt is never counted nowhere); ``record_success`` releases it. An
-attempt that never records an outcome (a crashed or cancelled request, the
-password step of a 2FA sign-in) is released by expiry: the counters are
-windowed by ``login_attempt_reservation_seconds`` and a window is counted for
-two windows, so a lost slot frees itself within twice that time.
+the attempt is never counted nowhere); ``record_success`` releases it and
+clears the failures. Every other attempt that ends without a miss ends with
+``release_attempt``, which releases the slot and forgives nothing: a right
+password on an account whose second factor is still to come, a proof that lost
+its one-time race. Expiry is only for a request that crashed or was cancelled
+before it could say: the counters are windowed by
+``login_attempt_reservation_seconds`` and a window is counted for two windows,
+so a lost slot frees itself within twice that time.
 
 The release pairs with the reservation THIS request made (held on the
 request object, or on the calling context outside a request), never with a
@@ -57,9 +60,8 @@ counter guessed from the clock: a release into the wrong window would
 refund a slot another attempt still holds.
 
 Only the account limit is reserved. One source's burst is bounded by the
-per-IP ``throttle:login`` the login routes carry; a per-source reservation
-would hold a slot across the 2FA step (the password step records no outcome)
-and refuse the owner's second factor after four typos.
+per-IP ``throttle:login`` the login routes carry, so a second reservation per
+source would bound nothing more.
 
 All thresholds are env-overridable via ``config("security.*")``.
 """
@@ -246,8 +248,9 @@ class LoginAttemptTracker:
         with a 429 here.
 
         With a source ``ip`` the check is the attempt's admission: it reserves
-        a slot against the account limit, released by ``record_failure`` /
-        ``record_success`` or by expiry (see the module docstring), and
+        a slot against the account limit, which the attempt ends with
+        ``record_failure``, ``record_success`` or ``release_attempt`` (expiry
+        is for a request that crashed, see the module docstring), and
         refuses with ``LoginLocked`` while the slots are all held. Without
         one it only reads the locks (``AccountLock`` asks that way after a
         failure); nothing is reserved because no outcome will follow.
@@ -535,6 +538,13 @@ class LoginAttemptTracker:
         except Exception as exc:
             raise cls._unavailable("IP-set clear", email, exc) from exc
         cls._release(email)
+
+    @classmethod
+    def release_attempt(cls, email: str | None) -> None:
+        """End an admitted attempt that was no miss but proved too little to
+        forgive the earlier ones: free its slot, keep every counter."""
+        if email:
+            cls._release(email)
 
     @classmethod
     def clear_lockout(cls, email: str | None) -> None:

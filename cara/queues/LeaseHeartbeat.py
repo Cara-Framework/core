@@ -49,6 +49,11 @@ says the cancellation is the heartbeat's). Re-taking a lapsed lease with
 SETNX would not be safe either: a run that took it in the gap and finished
 leaves no trace, and the stale run would then commit over its newer state.
 
+A run that awaits nothing for minutes (one synchronous call) would only be
+stopped when it is over. Such work calls :meth:`LeaseHeartbeat.stop_if_fenced`
+between two units of it: once the lease that fences the calling task is lost, the
+cancellation is raised there.
+
 A LEASE THAT COULD NOT BE RENEWED FOR ITS WHOLE LENGTH IS LOST TOO. ``renew``
 raising is a blip while the lease still has headroom, but once no renewal has
 landed for ``lease_seconds`` the lease has lapsed on the authority's side and
@@ -85,6 +90,8 @@ class LeaseHeartbeat:
 
     _live: ClassVar[set[LeaseHeartbeat]] = set()
     _live_lock: ClassVar[threading.Lock] = threading.Lock()
+    #: The heartbeats fencing a task now, the outermost of a task's first.
+    _fencing: ClassVar[list[LeaseHeartbeat]] = []
 
     def __init__(
         self,
@@ -149,11 +156,35 @@ class LeaseHeartbeat:
         run finishes never cancels whatever the task does next.
         """
         self._fence = (asyncio.get_running_loop(), asyncio.current_task())
+        with self._live_lock:
+            self._fencing.append(self)
         if self.lost:
             self._trip()
 
     def unfence(self) -> None:
         self._fence = None
+        with self._live_lock:
+            self._fencing[:] = [one for one in self._fencing if one is not self]
+
+    @classmethod
+    def stop_if_fenced(cls) -> None:
+        """Raise the fence's cancellation now if a lease fencing the calling task
+        is lost. For synchronous work, between two units of it; outside a fenced
+        task it does nothing."""
+        try:
+            task = asyncio.current_task()
+        except RuntimeError:  # no loop runs in this thread
+            return
+        if task is None:
+            return
+        with cls._live_lock:
+            fencing = list(cls._fencing)
+        for heartbeat in fencing:
+            fence = heartbeat._fence
+            if heartbeat.lost and fence is not None and fence[1] is task:
+                # A shutdown that cancelled the task too stays a cancellation.
+                heartbeat.fenced = heartbeat.fenced or not task.cancelling()
+                raise asyncio.CancelledError(f"lease {heartbeat.name} was lost")
 
     def _trip(self) -> None:
         fence = self._fence
@@ -162,7 +193,12 @@ class LeaseHeartbeat:
         loop, task = fence
 
         def _cancel() -> None:
-            if self._fence is fence and task is not None and not task.done():
+            if (
+                self._fence is fence
+                and not self.fenced
+                and task is not None
+                and not task.done()
+            ):
                 self.fenced = True
                 task.cancel()
 

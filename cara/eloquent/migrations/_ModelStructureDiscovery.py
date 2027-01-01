@@ -7,41 +7,7 @@ import re
 from pathlib import Path
 
 from .ModelDeclarationRefused import ModelDeclarationRefused
-
-_UNRESOLVED = object()
-
-
-def _literal_constants(tree: ast.Module) -> dict[str, object]:
-    """Module-level ``NAME = <literal>`` assignments of one parsed module."""
-    return {
-        target.id: node.value.value
-        for node in tree.body
-        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant)
-        for target in node.targets
-        if isinstance(target, ast.Name)
-    }
-
-
-def _sibling_constants(tree: ast.Module, file_path: Path) -> dict[str, object]:
-    """Literal constants a model imports by name from a sibling module.
-
-    Only ``from .<Module> import NAME [as ALIAS]`` — one relative level, a
-    module file next to the model — and only names that module assigns a
-    literal at its top level. Anything else stays unresolved, so an entry
-    that needs it still RAISES rather than vanishing.
-    """
-    constants: dict[str, object] = {}
-    for node in tree.body:
-        if not isinstance(node, ast.ImportFrom) or node.level != 1 or not node.module:
-            continue
-        sibling = file_path.parent / f"{node.module}.py"
-        if "." in node.module or not sibling.is_file():
-            continue
-        values = _literal_constants(ast.parse(sibling.read_text(encoding="utf-8")))
-        for alias in node.names:
-            if alias.name in values:
-                constants[alias.asname or alias.name] = values[alias.name]
-    return constants
+from .SchemaMetadata import SchemaMetadata
 
 
 def _model_discovery_parse_model_file(self, file_path: Path) -> dict | None:
@@ -51,22 +17,11 @@ def _model_discovery_parse_model_file(self, file_path: Path) -> dict | None:
 
     tree = ast.parse(content)
 
-    # Module-level literal constants, so an ``__indexes__`` entry written as
-    # an f-string (``f"WHERE status IN ({_STATUS_SQL})"``) resolves to real
-    # SQL instead of being skipped. The model file is parsed, never
-    # imported, so nothing else can supply these values. A constant may also
-    # live in a SIBLING module of the same package and be imported by name
-    # (``from .EventLogRoutines import _REFEREE_FUNCTION``): a model whose DDL
-    # outgrows one file splits it by responsibility without the generator
-    # losing an entry. The sibling is parsed the same way, never imported.
-    self._module_constants = {
-        **_sibling_constants(tree, file_path),
-        **_literal_constants(tree),
-    }
-
     for node in ast.walk(tree):
         if isinstance(node, ast.ClassDef) and self._is_model_class(node):
-            return self._extract_model_structure(node, file_path.stem, str(file_path))
+            return self._extract_model_structure(
+                node, file_path, SchemaMetadata(tree, file_path, node)
+            )
 
     return None
 
@@ -80,13 +35,16 @@ def _model_discovery_is_model_class(self, class_node: ast.ClassDef) -> bool:
 
 
 def _model_discovery_extract_model_structure(
-    self, class_node: ast.ClassDef, filename: str, file_path: str | None = None
+    self, class_node: ast.ClassDef, file_path: Path, metadata: SchemaMetadata
 ) -> dict:
-    """Extract model structure from AST looking for table attribute and fields() method."""
+    """Extract model structure from AST looking for table attribute and fields() method.
+
+    ``metadata`` resolves the constants the class writes its schema from: the
+    file is parsed, never imported, so nothing else can supply their values."""
     model_info = {
         "name": class_node.name,
-        "filename": filename,
-        "file": file_path,
+        "filename": file_path.stem,
+        "file": str(file_path),
         "table": None,
         "fields": {},
         "uses_soft_deletes": False,
@@ -154,11 +112,7 @@ def _model_discovery_extract_model_structure(
     # migration is a standalone class with no such attribute, so emitting
     # ``self.STATUS_PENDING`` verbatim raised AttributeError on up().
     self._class_constants = {
-        target.id: node.value.value
-        for node in class_node.body
-        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant)
-        for target in node.targets
-        if isinstance(target, ast.Name)
+        name: constant.node.value for name, constant in metadata.class_constants.items()
     }
     self._class_name = class_node.name
 
@@ -168,6 +122,17 @@ def _model_discovery_extract_model_structure(
         elif isinstance(node, ast.FunctionDef) and node.name == "fields":
             model_info["has_fields_method"] = True
             self._parse_fields_method(node, model_info)
+
+    for attribute, value in SchemaMetadata.lists(class_node):
+        entries = self._parse_schema_metadata(attribute, value, metadata)
+        if attribute == "__views__":
+            model_info["views"] = entries
+        else:
+            model_info["indexes"] = [
+                # ``down`` is optional: a plain index has one obvious undo.
+                {"down": f"DROP INDEX IF EXISTS {entry['name']}", **entry}
+                for entry in entries
+            ]
 
     # Set default table name if not specified
     if not model_info["table"]:
@@ -227,15 +192,8 @@ def _model_discovery_parse_model_attribute(
             ):
                 model_info["timestamps"] = assign_node.value.value
 
-            # Parse __views__ = [{"name": "...", "sql": "..."}]
-            elif target.id == "__views__" and isinstance(assign_node.value, ast.List):
-                model_info["views"] = self._parse_views_attribute(assign_node.value)
-
-            # Parse __indexes__ = [{"name": "...", "up": "...", "down": "..."}]
-            elif target.id == "__indexes__" and isinstance(assign_node.value, ast.List):
-                model_info["indexes"] = self._parse_indexes_attribute(assign_node.value)
-
-            # Parse __partition__ = {"by": "hash", "key": ..., "partitions": n}
+            # Parse __partition__ = {"by": "hash", "key": ..., "partitions": n,
+            # "storage": {...}}
             # (``cara.eloquent.schema.HashPartitioning``). A literal by contract:
             # anything else is kept as-is and refused by the renderer, never
             # silently dropped into an unpartitioned table.
@@ -292,21 +250,6 @@ def _model_discovery_snake_case(self, camel_str: str) -> str:
     return re.sub("([a-z0-9])([A-Z])", r"\1_\2", s1).lower()
 
 
-def _model_discovery_parse_views_attribute(self, list_node: ast.List) -> list:
-    """Parse ``__views__ = [{"name": "...", "sql": "..."}]`` from AST."""
-    views = []
-    for elt in list_node.elts:
-        if not isinstance(elt, ast.Dict):
-            continue
-        view_entry: dict[str, str] = {}
-        for key, value in zip(elt.keys, elt.values, strict=False):
-            if isinstance(key, ast.Constant) and isinstance(value, ast.Constant):
-                view_entry[key.value] = value.value
-        if view_entry.get("name") and view_entry.get("sql"):
-            views.append(view_entry)
-    return views
-
-
 def _model_discovery_parse_renamed_from_attribute(self, dict_node: ast.Dict) -> dict:
     """Parse ``__renamed_from__ = {"new": "old"}`` from AST.
 
@@ -328,106 +271,49 @@ def _model_discovery_parse_renamed_from_attribute(self, dict_node: ast.Dict) -> 
     return renames
 
 
-def _model_discovery_parse_indexes_attribute(self, list_node: ast.List) -> list:
-    """Parse ``__indexes__ = [{"name": .., "up": .., "down": ..}]`` from AST.
+def _model_discovery_parse_schema_metadata(
+    self, attribute: str, value: ast.expr, metadata: SchemaMetadata
+) -> list[dict[str, str]]:
+    """The entries of ``__indexes__`` (``name``, ``up`` and an optional
+    ``down``) or ``__views__`` (``name`` and ``sql``), each key as its text.
 
-    ``up`` is the forward SQL (CREATE [UNIQUE] INDEX …, ALTER TABLE … ADD
-    CONSTRAINT/COLUMN …). ``down`` is optional — when omitted it defaults to
-    ``DROP INDEX IF EXISTS <name>`` (the common case). Adjacent string
-    literals are merged by the parser, so multi-line SQL written as
-    implicitly-concatenated strings arrives here as a single constant.
-    """
-    indexes = []
-    for elt in list_node.elts:
-        # Only a dict LITERAL can be read without importing the model. Any
-        # other element (``*helper(...)``, a name, a call) would otherwise
-        # vanish: no DDL generated, nothing for schema:check to compare, and
-        # every gate green over a database that lacks the object.
-        if not isinstance(elt, ast.Dict):
-            raise ModelDeclarationRefused(
-                getattr(self, "_class_name", None),
-                f"__indexes__ element `{ast.unparse(elt)[:80]}` (line "
-                f"{getattr(elt, 'lineno', '?')}) is not a dict literal. The "
-                "model is parsed, never imported: write each entry as "
-                '{"name": ..., "up": ..., "down": ...}, interpolating only '
-                "module- or class-level string constants.",
+    Anything the parser cannot read is REFUSED, never skipped: a dropped entry
+    means the generator emits no DDL, ``schema:check`` has nothing to compare,
+    and the object simply never exists while every gate stays green."""
+
+    def refused(node: ast.AST, problem: str) -> ModelDeclarationRefused:
+        return ModelDeclarationRefused(
+            self._class_name,
+            f"{attribute} {problem} (line {getattr(node, 'lineno', '?')}). The model "
+            f"is parsed, never imported: write {attribute} as a list of "
+            "{"
+            + ", ".join(f'"{key}": ...' for key in SchemaMetadata.KEYS[attribute])
+            + "}, each value a string, a string constant of the class, the module "
+            "or a sibling module, or an f-string of those.",
+        )
+
+    if not isinstance(value, ast.List):
+        raise refused(value, "is not a list literal")
+    entries = []
+    for element in value.elts:
+        # A helper call spliced in (``*ledger(...)``), a name, a ``**base``:
+        # valid Python that builds the right list at import, and invisible here.
+        if not isinstance(element, ast.Dict) or None in element.keys:
+            raise refused(
+                element,
+                f"element `{ast.unparse(element)[:80]}` is not a dict literal",
             )
-        entry: dict[str, str] = {}
-        for key, value in zip(elt.keys, elt.values, strict=False):
-            if not isinstance(key, ast.Constant):
+        resolved = metadata.entry(attribute, element)
+        name = resolved.get("name")
+        called = f"entry '{name.text}'" if name else "entry"
+        for key in SchemaMetadata.KEYS[attribute]:
+            if key == "down" and key not in resolved:
                 continue
-            resolved = self._literal_sql(value)
-            if resolved is not _UNRESOLVED:
-                entry[key.value] = resolved
-        name = entry.get("name")
-        up = entry.get("up")
-        if not name and not up:
-            continue
-        # A named entry whose SQL will not resolve is FATAL, never skipped:
-        # a silently dropped __indexes__ entry means the generator emits no
-        # DDL, schema:check has nothing to compare, and the index simply
-        # never exists while every gate stays green.
-        if not up:
-            raise ModelDeclarationRefused(
-                getattr(self, "_class_name", None),
-                f"__indexes__ entry '{name}' has no resolvable 'up' SQL. "
-                "Interpolations must be module- or class-level string "
-                "constants — the model is parsed, never imported.",
-            )
-        if not name:
-            raise ModelDeclarationRefused(
-                getattr(self, "_class_name", None),
-                f"__indexes__ entry with SQL {up!r} has no resolvable 'name'.",
-            )
-        down = entry.get("down") or f"DROP INDEX IF EXISTS {name}"
-        indexes.append({"name": name, "up": up, "down": down})
-    return indexes
-
-
-def _model_discovery_literal_sql(self, node: ast.AST):
-    """Resolve a string node to its literal value, or ``_UNRESOLVED``.
-
-    Handles plain constants, a bare name of a module- or class-level string
-    constant, and f-strings whose interpolations are such names. Implicitly-concatenated string
-    literals are already merged by the parser; a concatenation that mixes in
-    an f-string arrives here as a single ``JoinedStr``.
-    """
-    if isinstance(node, ast.Constant):
-        return node.value if isinstance(node.value, str) else _UNRESOLVED
-
-    # A whole entry's SQL named by a constant (``"up": _REFEREE_TRIGGER``,
-    # imported from a sibling module): the same lookup an f-string uses.
-    if isinstance(node, (ast.Name, ast.Attribute)):
-        resolved = self._resolve_name(node)
-        return resolved if isinstance(resolved, str) else _UNRESOLVED
-
-    if isinstance(node, ast.JoinedStr):
-        parts: list[str] = []
-        for value in node.values:
-            if isinstance(value, ast.Constant) and isinstance(value.value, str):
-                parts.append(value.value)
-                continue
-            if not isinstance(value, ast.FormattedValue):
-                return _UNRESOLVED
-            resolved = self._resolve_name(value.value)
-            if not isinstance(resolved, str):
-                return _UNRESOLVED
-            parts.append(resolved)
-        return "".join(parts)
-
-    return _UNRESOLVED
-
-
-def _model_discovery_resolve_name(self, node: ast.AST):
-    """Look a bare name or ``self.NAME`` up in the class/module constants."""
-    if isinstance(node, ast.Name):
-        constants = getattr(self, "_module_constants", {})
-        if node.id in constants:
-            return constants[node.id]
-        return getattr(self, "_class_constants", {}).get(node.id, _UNRESOLVED)
-    if isinstance(node, ast.Attribute):
-        return getattr(self, "_class_constants", {}).get(node.attr, _UNRESOLVED)
-    return _UNRESOLVED
+            text = resolved.get(key)
+            if text is None or not text.text:
+                raise refused(element, f"{called} has no resolvable '{key}'")
+        entries.append({key: text.text for key, text in resolved.items()})
+    return entries
 
 
 def _model_discovery_parse_raw_sql_fields(self, dict_node: ast.Dict, model_info: dict):

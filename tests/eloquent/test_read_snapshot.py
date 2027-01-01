@@ -379,7 +379,8 @@ def test_a_built_relation_is_built_by_the_first_statement_and_read_by_the_rest(
         # ONE round trip: the session is reopened in the same snapshot, the
         # rows are built with their table's keys (never the bound column,
         # one key per leading column), and it is read-only again.
-        "ROLLBACK; BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ; "
+        f"{PostgresReadSnapshot._TEMP_SCHEMA}; "
+        "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ; "
         f"SET TRANSACTION SNAPSHOT '{SID}'; "
         f"CREATE TEMPORARY TABLE {_LISTING_TABLE} ON COMMIT DROP AS {_LISTING_SQL}; "
         f'CREATE INDEX ON {_LISTING_ROWS} ("id"); '
@@ -408,7 +409,7 @@ def test_a_later_build_of_the_session_keeps_what_it_built_and_guards_again(pool,
         for sent in session.log
         if isinstance(sent, str) and "CREATE TEMPORARY" in sent
     ]
-    assert len(builds) == 2 and builds[0].startswith("ROLLBACK; BEGIN TRANSACTION")
+    assert len(builds) == 2 and builds[0].startswith(PostgresReadSnapshot._TEMP_SCHEMA)
     # The second build leaves the read-only savepoint (which only read),
     # builds at the top level and guards again; the first table is not rebuilt.
     assert builds[1].startswith(

@@ -36,9 +36,14 @@ reporting DRIFT:
   * EXTRA indexes — a live index no model declares would vanish on the next
     regenerate-from-models. Indexes Postgres creates implicitly to back a
     PK/UNIQUE/EXCLUDE constraint are excluded — no model names those,
+  * trigger and function DEFINITIONS that differ from the model's, and functions
+    no model declares (an extension's, and one something still uses, excluded),
+  * a partitioned table whose partitions, or their storage parameters, are not
+    what ``__partition__`` declares,
   * CHANGED indexes — present by name, not as declared (columns, their order,
     UNIQUE, predicate, method, opclass, INCLUDE), compared as the server
-    spells both sides; and INVALID ones an interrupted CONCURRENTLY build
+    spells both sides; one whose declaration the server would not spell,
+    reported with its reason because nothing was compared; and INVALID ones an interrupted CONCURRENTLY build
     left behind. Because ``schema:verify`` is this command run against a
     from-zero database, it catches a directory that builds an index wrong.
 
@@ -72,10 +77,14 @@ from cara.schema import (
     missing_indexes,
     normalize_declared_checks,
     normalize_declared_indexes,
+    orphaned_functions,
     orphaned_indexes,
     orphaned_unique_constraints,
     partition_drift,
+    partition_storage,
+    probe_reshapes,
     read_named_ddl,
+    uncompared_indexes,
 )
 
 from ..CommandBase import CommandBase
@@ -178,7 +187,11 @@ class SchemaCheckCommand(CommandBase):
             # an unchanged name — columns, their order, UNIQUE, a predicate —
             # reads as drift instead of "present".
             live = normalize_declared_indexes(
-                live_schema, live, declared_indexes_by_table(checkable), schema_name
+                live_schema,
+                live,
+                declared_indexes_by_table(checkable),
+                schema_name,
+                probe_reshapes(checkable, live),
             )
             # Trigger and function bodies: a guard whose body was replaced
             # (``reject_audit_log_mutation`` returning NEW) keeps its name.
@@ -214,6 +227,10 @@ class SchemaCheckCommand(CommandBase):
                 drift = self._diff_table(table, declared, live_cols)
                 drift.extend(self._diff_objects(model, table, live))
                 drift.extend(partition_drift(model, table, live))
+                drift.extend(
+                    f"{operation.reason} — schema:plan sets them"
+                    for operation in partition_storage(model, table, live)
+                )
             except Exception as exc:
                 self.error(f"Comparing {table} crashed: {exc!r}. This is not drift.")
                 return 2
@@ -223,6 +240,17 @@ class SchemaCheckCommand(CommandBase):
                 self.warning(f"\nDrift in {model['name']} ({table}):")
                 for issue in drift:
                     self.info(f"   • {issue}")
+
+        # A function belongs to the schema, so every model's declarations decide.
+        extra, _still_used = orphaned_functions(models, live, [])
+        if extra:
+            total_drift += len(extra)
+            self.warning("\nDrift in functions:")
+            for operation in extra:
+                self.info(
+                    f"   • {operation.key} present in database but NOT declared in "
+                    f"any model — schema:plan drops it"
+                )
 
         self._summary(checked_tables, tables_with_drift, total_drift)
 
@@ -339,13 +367,19 @@ class SchemaCheckCommand(CommandBase):
                     f"{noun} '{name}' is NOT VALID in the database (attached, never "
                     f"validated: existing rows are unproven) — schema:plan validates it"
                 )
-        for operation in changed_routines(model, table, live):
+        try:
+            routines = changed_routines(model, table, live)
+        except SchemaPlanRefused as refusal:
+            issues.append(str(refusal))
+            routines = []
+        for operation in routines:
             verb = (
                 "enables"
                 if operation.kind in ("enable_trigger", "enforce_foreign_key")
                 else "replaces"
             )
             issues.append(f"{operation.reason} — schema:plan {verb} it")
+        issues.extend(uncompared_indexes(model, table, live))
         # An index present by NAME is not necessarily the declared index: its
         # columns, their order, UNIQUE or predicate may have changed, or an
         # interrupted CONCURRENTLY build left it INVALID.

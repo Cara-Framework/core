@@ -156,24 +156,41 @@ READ_CLOCK_BOUND_SQL = (
     "'infinity'::timestamptz)"
 )
 
-#: The database's own clocks (a function call or the SQL-standard keyword).
-_CLOCK = re.compile(
-    r"(?<!\w)(?:now|clock_timestamp|statement_timestamp|transaction_timestamp|timeofday)"
-    r"\s*\(|(?<![\w.\"])(?:current_date|current_timestamp|current_time|localtimestamp|"
-    r"localtime)(?![\w\"])",
-    re.IGNORECASE,
-)
-_CLOCK_WORDS = ("now", "current_", "local", "_timestamp", "timeofday")
+#: The database's own clocks: a function call, or an SQL-standard keyword. Over
+#: lower-case text, each by its own word: a page's statements are 100 kB and more, and
+#: one alternation tried at every character of them took 260 ms of a page read at an
+#: instant, where asking first whether the word is there at all takes one or two.
+_CLOCKS = {
+    **{
+        name: re.compile(rf"(?<!\w){name}\s*\(")
+        for name in (
+            "now",
+            "clock_timestamp",
+            "statement_timestamp",
+            "transaction_timestamp",
+            "timeofday",
+        )
+    },
+    **{
+        name: re.compile(rf"(?<![\w.\"]){name}(?![\w\"])")
+        for name in (
+            "current_date",
+            "current_timestamp",
+            "current_time",
+            "localtimestamp",
+            "localtime",
+        )
+    },
+}
 #: String literals and comments: text, not SQL (a word there reads nothing).
 _INERT = re.compile(r"'(?:[^']|'')*'|--[^\n]*|/\*.*?\*/", re.DOTALL)
 
 
+@functools.lru_cache(maxsize=16)
 def _reads_clock(sql: str) -> bool:
     """Does ``sql`` read the database clock other than through READ_CLOCK_SQL?"""
-    lowered = sql.lower()
-    if not any(word in lowered for word in _CLOCK_WORDS):
-        return False
-    return _CLOCK.search(_INERT.sub(" ", sql.replace(READ_CLOCK_SQL, " "))) is not None
+    text = _INERT.sub(" ", sql.replace(READ_CLOCK_SQL, " ")).lower()
+    return any(name in text and clock.search(text) for name, clock in _CLOCKS.items())
 
 
 @dataclass(frozen=True, slots=True)
@@ -277,19 +294,20 @@ class ReadScope:
                 )
 
 
-def _mentioned(sql: str, names: tuple[str, ...]) -> set[str]:
+@functools.lru_cache(maxsize=16)
+def _mentioned(sql: str, names: tuple[str, ...]) -> frozenset[str]:
     """Which of ``names`` ``sql`` reads as an unqualified relation, in one
-    pass. (A false positive only adds an unread ``WITH``; a qualified
+    pass, kept for the few times one statement asks it. (A false positive only adds an unread ``WITH``; a qualified
     ``schema.name`` or a column ``alias.name`` is not a mention.)"""
     # Only the names the text holds at all reach the pattern (a substring
     # test is the cheap filter; the pattern decides what is a relation).
     candidates = tuple(name for name in names if name in sql)
     if not candidates:
-        return set()
-    return {
+        return frozenset()
+    return frozenset(
         match.group("bare") or match.group("quoted")
         for match in _mention_pattern(candidates).finditer(sql)
-    }
+    )
 
 
 @functools.lru_cache(maxsize=512)
@@ -306,10 +324,24 @@ def _mention_pattern(names: tuple[str, ...]) -> re.Pattern[str]:
     )
 
 
+#: What stands before the name a ``WITH`` item defines.
+_OPENS_ITEM = re.compile(r'(?:\bWITH(?:\s+RECURSIVE)?|,)\s*"?\Z', re.IGNORECASE)
+#: How far back that is looked for: past any indentation.
+_ITEM_HEAD = 400
+
+
 def _defines(sql: str, name: str) -> bool:
-    """Does the statement's own ``WITH`` define ``name``?"""
-    pattern = rf'(?:\bWITH(?:\s+RECURSIVE)?|,)\s*"?{re.escape(name)}"?\s+AS\b'
-    return re.search(pattern, sql, re.IGNORECASE) is not None
+    """Does the statement's own ``WITH`` define ``name``? Asked from the name on: the
+    few places a statement of 100 kB names it, not each of its commas."""
+    return any(
+        _OPENS_ITEM.search(sql, max(0, named.start() - _ITEM_HEAD), named.start())
+        for named in _item_pattern(name).finditer(sql)
+    )
+
+
+@functools.lru_cache(maxsize=512)
+def _item_pattern(name: str) -> re.Pattern[str]:
+    return re.compile(rf'{re.escape(name)}"?\s+(?i:AS)\b')
 
 
 _SCOPE: ContextVar[ReadScope | None] = ContextVar("cara_read_scope", default=None)

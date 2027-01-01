@@ -25,7 +25,19 @@ from __future__ import annotations
 import re
 
 from cara.exceptions import SchemaPlanRefused
+from cara.schema.CheckRecipe import (
+    adds_only_checks,
+    attach_check,
+    entry_checks,
+    refusing_rows,
+)
 from cara.schema.DeclaredIndex import _declared_blueprint_indexes, _unique_index_preflight
+from cara.schema.EntryStatements import (
+    creations,
+    locks_table,
+    runs_concurrently,
+    undo_missing,
+)
 from cara.schema.IndexDrift import (
     drifted_indexes,
     quoted_name,
@@ -35,52 +47,7 @@ from cara.schema.IndexDrift import (
 from cara.schema.LiveSchema import LiveSchema
 from cara.schema.Operation import ADDITIVE, DESTRUCTIVE, LOCKING, Operation
 
-#: Object names an ``__indexes__`` entry's SQL actually creates.
-_CREATES_RE = re.compile(
-    r"(?:CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+NOT\s+EXISTS\s+)?"
-    r"|ADD\s+CONSTRAINT\s+"
-    r"|CREATE\s+(?:OR\s+REPLACE\s+)?(?:CONSTRAINT\s+)?TRIGGER\s+"
-    r"|CREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+)"
-    r"\"?(?P<name>\w+)\"?",
-    re.IGNORECASE,
-)
-
-_CREATES_FUNCTION_RE = re.compile(
-    r"\bCREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\b", re.IGNORECASE
-)
 _BUILDS_INDEX_RE = re.compile(r"\bCREATE\s+(?:UNIQUE\s+)?INDEX\b", re.IGNORECASE)
-#: An entry carrying a function AND one of these still locks its table.
-_TAKES_TABLE_LOCK_RE = re.compile(
-    r"\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:CONSTRAINT\s+)?TRIGGER\b"
-    r"|\bCREATE\s+(?:UNIQUE\s+)?INDEX\b|\bALTER\s+TABLE\b",
-    re.IGNORECASE,
-)
-
-#: Extensions live in a schema-wide catalogue, not the table's namespace, and
-#: the entry that installs one is conventionally labelled after the entry
-#: (``ext_pg_trgm``) rather than after the extension.
-_CREATES_EXTENSION_RE = re.compile(
-    r"CREATE\s+EXTENSION\s+(?:IF\s+NOT\s+EXISTS\s+)?\"?(?P<name>\w+)\"?",
-    re.IGNORECASE,
-)
-
-#: A column added by named DDL rather than by a field. Cara reaches for this
-#: when the model DSL has no builder for the type — a GENERATED ALWAYS AS
-#: ``tsvector`` is the live example — so the column exists in the database and
-#: in no ``fields`` dict, and only the table's own column list can answer for
-#: it.
-_ADDS_COLUMN_RE = re.compile(
-    r"ADD\s+COLUMN\s+(?:IF\s+NOT\s+EXISTS\s+)?\"?(?P<name>\w+)\"?",
-    re.IGNORECASE,
-)
-
-
-#: ``ALTER COLUMN c SET STATISTICS n`` reads as ``statistics:c=n``, matched
-#: against :attr:`LiveSchema.column_statistics`.
-_SETS_STATISTICS_RE = re.compile(
-    r"ALTER\s+COLUMN\s+\"?(?P<name>\w+)\"?\s+SET\s+STATISTICS\s+(?P<target>\d+)",
-    re.IGNORECASE,
-)
 
 
 def created_objects(up_sql: str) -> set[str] | None:
@@ -108,17 +75,7 @@ def created_objects(up_sql: str) -> set[str] | None:
     (:func:`stored_name`), since the catalogue holds names cut to 63 bytes.
     """
 
-    def named(match: re.Match) -> str:
-        return stored_name(match.group("name"))
-
-    found = {named(match) for match in _CREATES_RE.finditer(up_sql)}
-    found |= {f"extension:{named(m)}" for m in _CREATES_EXTENSION_RE.finditer(up_sql)}
-    found |= {f"column:{named(m)}" for m in _ADDS_COLUMN_RE.finditer(up_sql)}
-    found |= {
-        f"statistics:{named(m)}={int(m.group('target'))}"
-        for m in _SETS_STATISTICS_RE.finditer(up_sql)
-    }
-    return found or None
+    return {creation.object_name for creation in creations(up_sql)} or None
 
 
 def _adopt_unique_index(
@@ -373,58 +330,28 @@ def missing_checks(model: dict, table: str, live: LiveSchema) -> list[Operation]
     CHECK. Each lands as the safe two-step recipe: ``ADD CONSTRAINT ... NOT
     VALID`` (metadata only, no scan) then ``VALIDATE CONSTRAINT`` (scans
     without blocking writes), with a preflight proving the rows already
-    satisfy it before either runs.
+    satisfy it before either runs. An ``__indexes__`` entry that adds CHECKs and
+    nothing else is one more way to declare them, and lands here too.
     """
-    live_checks = live.checks.get(table, set())
-    operations: list[Operation] = []
-    for name, expression in _declared_checks(model, table):
-        if name in live_checks:
-            continue
-        operations.append(
-            Operation(
-                kind="add_check",
-                table=table,
-                key=f"{table}:{name}",
-                forward_sql=(
-                    f'ALTER TABLE "{table}" ADD CONSTRAINT {quoted_name(name)} '
-                    f"CHECK ({expression}) NOT VALID"
-                ),
-                reverse_sql=(
-                    f'ALTER TABLE "{table}" DROP CONSTRAINT IF EXISTS {quoted_name(name)}'
-                ),
-                safety=LOCKING,
-                reason="model declares a CHECK constraint absent from the database",
-                notes=(
-                    "attached NOT VALID: existing rows are not scanned here — "
-                    "the paired VALIDATE does that without blocking writes",
-                ),
-            )
-        )
-        operations.append(
-            Operation(
-                kind="validate_check",
-                table=table,
-                key=f"{table}:{name}:validate",
-                forward_sql=(
-                    f'ALTER TABLE "{table}" VALIDATE CONSTRAINT {quoted_name(name)}'
-                ),
-                reverse_sql=None,
-                safety=LOCKING,
-                reason="prove the existing rows satisfy the attached CHECK",
-                preflight_sql=(
-                    f'SELECT 1 FROM "{table}" WHERE NOT ({expression}) LIMIT 1'
-                ),
-                preflight_failure=(
-                    f"{table} holds rows violating {name} — repair the data "
-                    "before validating the constraint"
-                ),
-                notes=(
-                    "no reverse recorded: validation has nothing to undo — the "
-                    "paired ADD CONSTRAINT's reverse removes the constraint",
-                ),
-            )
-        )
-    return operations
+    present = live.objects_on(table) | live.checks.get(table, set())
+    declared: dict[str, str] = {}
+    entries = [entry.get("up") or "" for entry in model.get("indexes") or []]
+    for name, expression in [
+        *_declared_checks(model, table),
+        *(
+            check
+            for up in entries
+            if adds_only_checks(up, table)
+            for check in entry_checks(up)
+        ),
+    ]:
+        declared.setdefault(name, expression)
+    return [
+        operation
+        for name, expression in declared.items()
+        if name not in present
+        for operation in attach_check(table, name, expression)
+    ]
 
 
 def orphaned_checks(model: dict, table: str, live: LiveSchema) -> list[Operation]:
@@ -563,18 +490,14 @@ def missing_indexes(model: dict, table: str, live: LiveSchema) -> list[Operation
                 f"or silently drop a real object from the plan. Express it as "
                 f"DDL naming its object (CREATE [UNIQUE] INDEX, ADD CONSTRAINT, "
                 f"CREATE TRIGGER, CREATE FUNCTION, CREATE EXTENSION, ADD COLUMN, "
-                f"ALTER COLUMN ... SET STATISTICS) "
+                f"ALTER COLUMN ... SET STATISTICS, CREATE STATISTICS) "
                 f"— a DO block wrapping one of those reads fine."
             )
-        if created <= present:
-            continue
-        concurrent = "CONCURRENTLY" in up.upper()
+        if created <= present or adds_only_checks(up, table):
+            continue  # there, or :func:`missing_checks`' to attach
+        concurrent = runs_concurrently(up)
         # An extension install or a stand-alone function locks no table.
-        lock_free = (
-            concurrent
-            or all(n.startswith("extension:") for n in created)
-            or (_CREATES_FUNCTION_RE.search(up) and not _TAKES_TABLE_LOCK_RE.search(up))
-        )
+        lock_free = concurrent or not locks_table(up)
         # Only an index has a concurrent form: a trigger or a constraint told
         # to "declare it CONCURRENTLY" could only act on it by deleting it.
         lock_note = (
@@ -582,14 +505,19 @@ def missing_indexes(model: dict, table: str, live: LiveSchema) -> list[Operation
             if not lock_free and _BUILDS_INDEX_RE.search(up)
             else ()
         )
-        preflight_sql, preflight_failure = _unique_index_preflight(up, table, name)
+        preflight_sql, preflight_failure = _entry_preflight(up, table, name, present)
+        # ``down`` undoes the whole entry; where a part of it was there before,
+        # only what this creates may go again (``EntryStatements``).
+        reverse = index.get("down")
+        if reverse and not created.isdisjoint(present):
+            reverse = undo_missing(up, table, live, created - present)
         operations.append(
             Operation(
                 kind="create_index",
                 table=table,
                 key=f"{table}:{name}",
                 forward_sql=up,
-                reverse_sql=index.get("down"),
+                reverse_sql=reverse,
                 safety=ADDITIVE if lock_free else LOCKING,
                 reason="named DDL declared by the model, absent from the database",
                 transactional=not concurrent,
@@ -599,6 +527,21 @@ def missing_indexes(model: dict, table: str, live: LiveSchema) -> list[Operation
             )
         )
     return operations
+
+
+def _entry_preflight(
+    up: str, table: str, name: str, present: set[str]
+) -> tuple[str | None, str | None]:
+    """What the rows must answer before the whole entry runs as one statement."""
+    checks = [check for check in entry_checks(up) if check[0] not in present]
+    if not checks:
+        return _unique_index_preflight(up, table, name)
+    names = ", ".join(check for check, _ in checks)
+    return (
+        refusing_rows(table, [expression for _, expression in checks]),
+        f"{table} holds rows violating {names} — repair the data before the "
+        f"entry '{name}' adds it",
+    )
 
 
 def declared_index_names(model: dict, table: str) -> set[str]:

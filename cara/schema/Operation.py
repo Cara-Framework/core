@@ -240,6 +240,18 @@ _CREATES_FUNCTION = re.compile(
 )
 _CREATES_EXTENSION = re.compile(r"\bCREATE\s+EXTENSION\b", re.IGNORECASE)
 
+_CREATED_FUNCTION = re.compile(
+    r"\bCREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+"
+    r"(?:\"?\w+\"?\.)?\"?(?P<name>\w+)\"?\s*\(",
+    re.IGNORECASE,
+)
+
+
+def calls_function(sql: str | None, name: str) -> bool:
+    """Whether ``sql`` writes ``name(``: a call, or its own definition."""
+    return bool(re.search(rf'(?<!\w)"?{re.escape(name)}"?\s*\(', sql or ""))
+
+
 #: Kinds that only PROVE existing rows satisfy a constraint already attached.
 #: They have no reverse because there is nothing to undo: the paired ADD (or
 #: replace) carries the reverse that removes the constraint.
@@ -346,6 +358,8 @@ def _ddl_precedence(operation: Operation) -> int:
     ranks as a trigger: it carries its own function and only needs the
     stand-alone functions to exist before it.
 
+    A rename comes before a new column, which may take the name it frees.
+
     A new column precedes a stand-alone function in the additive class, where
     a function now sorts: a ``LANGUAGE sql`` body is validated at creation and
     may read that column. A batched backfill comes after the triggers, so a
@@ -356,6 +370,8 @@ def _ddl_precedence(operation: Operation) -> int:
     ``ai_credit_entry_spend_period_check``) fills the existing rows first;
     validated before the fill, the CHECK refused every one of them.
     """
+    if operation.kind == "rename_column":
+        return -1
     if operation.kind == "add_column":
         return 0
     if operation.kind in _VALIDATES:
@@ -402,7 +418,12 @@ def sort_operations(
 
     Within one safety class, :func:`_ddl_precedence` orders named-DDL creates
     by dependency (extension → function → other → trigger) before the stable
-    table/key tiebreak.
+    table/key tiebreak. Whatever calls a function another operation creates or
+    changes then follows that operation, in any class (:func:`_callees_first`).
+
+    An undeclared function is dropped after everything else, whatever its
+    class: what ran it (a trigger that now runs another function, a dropped
+    CHECK) goes first.
 
     On one table a ``drop_column`` runs after every other drop: ``DROP
     COLUMN`` takes the CHECKs and indexes involving that column with it, so a
@@ -421,6 +442,7 @@ def sort_operations(
         key=lambda op: (
             op.table != LEDGER_TABLE,
             not _CREATES_EXTENSION.search(op.forward_sql),
+            op.kind == "drop_function",
             SAFETY_ORDER.get(op.safety, 9),
             op.kind != "create_table",
             _ddl_precedence(op),
@@ -436,7 +458,47 @@ def sort_operations(
         strict=True,
     ):
         ordered[slot] = create
-    return ordered
+    return _callees_first(ordered)
+
+
+def _callees_first(operations: list[Operation]) -> list[Operation]:
+    """Every function before what calls it, and dropped after it.
+
+    Postgres checks a ``LANGUAGE sql`` body when it is created: a wrapper that
+    selects from another function was refused when the alphabet put it ahead
+    of the one it reads (``stock_ledger`` before ``stock_ledger_all``), new or
+    with new columns. Undeclared functions leave the other way round, so a
+    rollback, newest first, makes the inner one again before its wrapper.
+    """
+    made = [
+        {match["name"] for match in _CREATED_FUNCTION.finditer(op.forward_sql)}
+        for op in operations
+    ]
+    names = set().union(*made)
+    needs: list[set[int]] = []
+    for index, op in enumerate(operations):
+        if op.kind == "drop_function":
+            needs.append(
+                {
+                    other
+                    for other, caller in enumerate(operations)
+                    if other != index
+                    and caller.kind == "drop_function"
+                    and calls_function(caller.reverse_sql, op.table)
+                }
+            )
+            continue
+        called = {
+            name for name in names - made[index] if calls_function(op.forward_sql, name)
+        }
+        needs.append(
+            {
+                other
+                for other, created in enumerate(made)
+                if other != index and created & called
+            }
+        )
+    return _needed_first(operations, needs)
 
 
 def _referenced_first(
@@ -444,26 +506,38 @@ def _referenced_first(
 ) -> list[Operation]:
     """``creates`` with every referenced new table before its referrers.
 
-    Kahn's algorithm, always taking the earliest ready create so the result
-    stays the name order wherever the references allow it. A cycle among new
-    tables cannot be created by inline keys in ANY order; its members keep
-    their name order and the migration's own error names the cycle.
+    A cycle among new tables cannot be created by inline keys in ANY order;
+    its members keep their name order and the migration's own error names the
+    cycle.
     """
-    pending = list(creates)
-    created = {op.table for op in creates}
+    return _needed_first(
+        creates,
+        [
+            {
+                index
+                for index, other in enumerate(creates)
+                if other.table != op.table
+                and other.table in references.get(op.table, set())
+            }
+            for op in creates
+        ],
+    )
+
+
+def _needed_first(operations: list[Operation], needs: list[set[int]]) -> list[Operation]:
+    """``operations`` with each one after those it ``needs`` (by index).
+
+    Kahn's algorithm, always taking the earliest ready one, so the result
+    keeps the given order wherever the needs allow it; a cycle keeps it too.
+    """
+    pending = list(range(len(operations)))
+    placed: set[int] = set()
     result: list[Operation] = []
     while pending:
-        placed = {op.table for op in result}
-        ready = next(
-            (
-                op
-                for op in pending
-                if not ((references.get(op.table, set()) & created) - placed - {op.table})
-            ),
-            pending[0],
-        )
+        ready = next((i for i in pending if needs[i] <= placed), pending[0])
         pending.remove(ready)
-        result.append(ready)
+        placed.add(ready)
+        result.append(operations[ready])
     return result
 
 
@@ -479,6 +553,7 @@ __all__ = [
     "Operation",
     "SAFETY_ORDER",
     "SCHEMA_CHANGE_LOCK",
+    "calls_function",
     "STATUS_APPLIED",
     "STATUS_FAILED",
     "STATUS_REVERSED",

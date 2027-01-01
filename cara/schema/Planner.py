@@ -35,10 +35,16 @@ from cara.schema.ConstraintDrift import (
     orphaned_unique_constraints,
     raw_foreign_keys,
 )
-from cara.schema.IndexDrift import changed_indexes
+from cara.schema.IndexDrift import changed_indexes, uncompared_indexes
+from cara.schema.JudgedFills import ask_judged_rows
 from cara.schema.LiveColumnType import readd_column_sql
-from cara.schema.LiveSchema import LiveSchema, declared_columns
-from cara.schema.NamedDdlBodies import changed_routines
+from cara.schema.LiveSchema import (
+    LiveSchema,
+    declared_columns,
+    declared_renames,
+    missing_columns,
+)
+from cara.schema.NamedDdlBodies import absorb_creates, changed_routines
 from cara.schema.NullableBackfill import batched_backfill, fills_nullable
 from cara.schema.Objects import (
     declared_foreign_keys,
@@ -56,8 +62,9 @@ from cara.schema.Operation import (
     Operation,
     sort_operations,
 )
+from cara.schema.OrphanedFunctions import orphaned_functions
 from cara.schema.OrphanedTables import orphaned_tables
-from cara.schema.PartitionDrift import partition_refusals
+from cara.schema.PartitionDrift import partition_refusals, partition_storage
 
 
 def plan(
@@ -79,13 +86,15 @@ def plan(
       were the whole story, which is why these are returned rather than logged.
     * **notices** — something a human should see that is NOT an operation:
       an orphaned TABLE may be an extension's or the tracker's, and a DROP
-      derived from a guess is unforgivable at that scale. Partitions of a
+      derived from a guess is unforgivable at that scale; an undeclared
+      function something undeclared still runs cannot be dropped. Partitions of a
       partitioned parent are hidden by ``LiveSchema`` and refused against
       ``__partition__`` (``PartitionDrift.partition_refusals``).
     """
     operations: list[Operation] = []
     refusals: list[str] = []
     notices: list[str] = []
+    uncompared: list[str] = []
 
     planned = [
         model
@@ -132,53 +141,47 @@ def plan(
             )
             continue
 
-        renames = _declared_renames(model)
-        for new_name, old_name in sorted(renames.items()):
-            if old_name in live_columns and new_name not in live_columns:
-                operations.append(
-                    Operation(
-                        kind="rename_column",
-                        table=table,
-                        key=f"{table}.{new_name}",
-                        forward_sql=(
-                            f'ALTER TABLE "{table}" '
-                            f'RENAME COLUMN "{old_name}" TO "{new_name}"'
-                        ),
-                        reverse_sql=(
-                            f'ALTER TABLE "{table}" '
-                            f'RENAME COLUMN "{new_name}" TO "{old_name}"'
-                        ),
-                        safety=ADDITIVE,
-                        reason=(
-                            f"model declares __renamed_from__: {old_name} → {new_name}"
-                        ),
-                    )
+        # Only where this database has the old column: elsewhere a rename's
+        # target is a plain ADD.
+        renamed_now = declared_renames(model, live_columns)
+        for new_name, old_name in sorted(renamed_now.items()):
+            operations.append(
+                Operation(
+                    kind="rename_column",
+                    table=table,
+                    key=f"{table}.{new_name}",
+                    forward_sql=(
+                        f'ALTER TABLE "{table}" '
+                        f'RENAME COLUMN "{old_name}" TO "{new_name}"'
+                    ),
+                    reverse_sql=(
+                        f'ALTER TABLE "{table}" '
+                        f'RENAME COLUMN "{new_name}" TO "{old_name}"'
+                    ),
+                    safety=ADDITIVE,
+                    reason=(f"model declares __renamed_from__: {old_name} → {new_name}"),
                 )
-                # The renamed column is then compared to its DECLARED shape. A
-                # rename that stopped at the name left ``zip3`` varchar(3)
-                # under ``postal_prefix`` string(10): a 4-character prefix
-                # failed to write until somebody ran a second plan.
-                if new_name in declared:
-                    try:
-                        operations.extend(
-                            alter_column(
-                                table,
-                                new_name,
-                                declared[new_name],
-                                live_columns[old_name],
-                            )
+            )
+            # The renamed column is then compared to its DECLARED shape. A
+            # rename that stopped at the name left ``zip3`` varchar(3)
+            # under ``postal_prefix`` string(10): a 4-character prefix
+            # failed to write until somebody ran a second plan.
+            if new_name in declared:
+                try:
+                    operations.extend(
+                        alter_column(
+                            table,
+                            new_name,
+                            declared[new_name],
+                            live_columns[old_name],
                         )
-                    except SchemaPlanRefused as refusal:
-                        refusals.append(f"{table}.{new_name}: {refusal}")
+                    )
+                except SchemaPlanRefused as refusal:
+                    refusals.append(f"{table}.{new_name}: {refusal}")
 
-        renamed_away = {old for new, old in renames.items() if old in live_columns}
-        # A rename target whose old column this database never had is a plain ADD.
-        renamed_now = {
-            new: old
-            for new, old in renames.items()
-            if old in live_columns and new not in live_columns
-        }
-        added_now = set(declared) - set(live_columns) - set(renamed_now)
+        # A declared rename owns its old column, run now or later: never a drop.
+        renamed_away = {str(old) for old in (model.get("renamed_from") or {}).values()}
+        added_now = missing_columns(model, live_columns)
 
         for name in sorted(added_now):
             try:
@@ -206,7 +209,10 @@ def plan(
                 )
             )
 
-        for name in sorted(set(declared) & set(live_columns)):
+        # A name a rename frees is not the declared column: compared with it,
+        # the old column would be altered under a name it no longer has.
+        kept = set(live_columns) - set(renamed_now.values())
+        for name in sorted(set(declared) & kept):
             try:
                 operations.extend(
                     alter_column(table, name, declared[name], live_columns[name])
@@ -225,6 +231,7 @@ def plan(
         # a name comparison calls it done, so it is diffed by definition.
         try:
             operations.extend(changed_indexes(model, table, live))
+            uncompared.extend(uncompared_indexes(model, table, live))
         except SchemaPlanRefused as refusal:
             refusals.append(str(refusal))
         operations.extend(orphaned_unique_constraints(model, table, live))
@@ -233,15 +240,35 @@ def plan(
         # never called unchanged just because the probe could not spell it.
         operations.extend(changed_checks(model, table, live, renamed_now, added_now))
         operations.extend(orphaned_checks(model, table, live))
-        # A trigger or function whose BODY changed under its name.
-        operations.extend(changed_routines(model, table, live))
+        # A trigger or function whose DEFINITION changed under its name.
+        try:
+            operations.extend(changed_routines(model, table, live))
+        except SchemaPlanRefused as refusal:
+            refusals.append(str(refusal))
+        operations.extend(partition_storage(model, table, live))
         # Foreign keys, missing direction only: an EXTRA live key is not the
         # model's business, and dropping one on a guess is how referential
         # integrity disappears quietly.
         operations.extend(missing_foreign_keys(model, table, live))
 
+    operations = absorb_creates(operations)
+    operations = ask_judged_rows(planned, live, operations)
+    dropped, still_used = orphaned_functions(models, live, operations)
+    operations.extend(dropped)
+    notices.extend(still_used)
     notices.extend(orphaned_tables({m["table"] for m in planned}, live))
     operations = partition_refusals(planned, live, operations, refusals)
+    if operations:
+        # What the index waits for may be this plan's own work: a function a new
+        # table's migration creates, an extension, a column's new type. A refusal
+        # would block the plan that brings it. Which operation it is cannot be
+        # read from the statements, and need not be: schema:check stays red, and
+        # with nothing left to run the next plan refuses.
+        notices.extend(
+            f"{found} — plan again once this one is in" for found in uncompared
+        )
+    else:
+        refusals.extend(uncompared)
 
     return sort_operations(operations, _references(planned)), refusals, notices
 
@@ -258,14 +285,6 @@ def _references(models: list[dict]) -> dict[str, set[str]]:
         }
         for model in models
     }
-
-
-# ── helpers ─────────────────────────────────────────────────────────────────
-
-
-def _declared_renames(model: dict) -> dict[str, str]:
-    renames = model.get("renamed_from") or {}
-    return {str(new): str(old) for new, old in renames.items()}
 
 
 __all__ = ["plan"]

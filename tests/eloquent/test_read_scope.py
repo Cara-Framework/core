@@ -340,3 +340,23 @@ def test_an_open_transaction_runs_it_in_a_read_only_savepoint_and_keeps_going():
         "RELEASE SAVEPOINT cara_read_scope",
         "close",
     ]
+
+
+def test_a_statement_s_own_with_item_is_found_however_it_is_written():
+    """Asked from the name on: past any indentation, quoted or not, first or later."""
+    for item in ("WITH listing AS (", 'WITH x AS (1),\n        "listing" as ('):
+        with read_scope({"listing": ("SELECT 1 AS id", [])}) as scope:
+            sql = f"{item}SELECT 2 AS id) SELECT id FROM listing"
+            assert scope.statement(sql) == sql
+            named = "WITH x AS (SELECT 1 AS listing) SELECT id FROM listing"
+            assert "SELECT 1 AS id" in scope.statement(named)
+
+
+def test_a_clock_is_seen_through_a_comment_and_not_in_a_longer_word():
+    at = datetime(2026, 12, 25, tzinfo=UTC)
+    with read_scope(clock=at) as scope:
+        for clock in ("now /* here */ ()", "NOW()", "current_date"):
+            with pytest.raises(ReadScopeRefused):
+                scope.statement(f"SELECT {clock}")
+        for fine in ("known_at", "unknown(1)", "x.current_date", "'now()'"):
+            scope.statement(f"SELECT {fine} FROM t")

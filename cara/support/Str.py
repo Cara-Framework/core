@@ -236,6 +236,11 @@ def email_mask(email: str) -> str:
         email: Raw email address. Empty / ``None`` / strings without
             ``@`` return ``""`` so callers can chain without guards.
 
+    One address and one line, whatever the input: a value holding a second address or
+    a line break (``"a@b.com\\r\\nBcc: c@d.com"``) shows only the domain after its
+    last ``@``, up to the first space, so it neither names anybody nor starts a log
+    line of its own.
+
     Returns:
         ``"<local-mask>@<domain>"``. Local parts of length ≤ 2 are
         fully masked (no leak of first letter); longer locals show
@@ -251,7 +256,8 @@ def email_mask(email: str) -> str:
     """
     if not email or "@" not in email:
         return ""
-    local_part, domain = email.split("@", 1)
+    local_part, domain = email.strip().rsplit("@", 1)
+    domain = next(iter(domain.split()), "")
     if len(local_part) <= 2:
         masked_local = "*" * len(local_part)
     else:

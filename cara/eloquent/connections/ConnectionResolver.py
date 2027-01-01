@@ -35,6 +35,7 @@ from cara.exceptions import (
 from ..connections.ConnectionFactory import ConnectionFactory
 from ..connections.PostgresConnection import PostgresConnection
 from ..connections.SQLiteConnection import SQLiteConnection
+from ..connections.TransactionMark import TransactionMark
 from ..Isolation import Isolation
 from ..query import QueryBuilder
 from ..schema import Schema
@@ -63,6 +64,12 @@ _AFTER_COMMIT_CALLBACKS: ContextVar[dict[str, list] | None] = ContextVar(
 )
 _AFTER_ROLLBACK_CALLBACKS: ContextVar[dict[str, list] | None] = ContextVar(
     "cara.eloquent.connection_resolver.after_rollback_callbacks", default=None
+)
+
+# The marks of the open transaction levels somebody asked for
+# (``transaction_mark``): connection name -> level -> mark.
+_TRANSACTION_MARKS: ContextVar[dict[str, dict[int, TransactionMark]] | None] = ContextVar(
+    "cara.eloquent.connection_resolver.transaction_marks", default=None
 )
 
 
@@ -103,6 +110,15 @@ def _get_after_rollback_registry() -> dict[str, list]:
     return registry
 
 
+def _get_mark_registry() -> dict[str, dict[int, TransactionMark]]:
+    """Return this context's marks of open transaction levels."""
+    registry = _TRANSACTION_MARKS.get()
+    if registry is None:
+        registry = {}
+        _TRANSACTION_MARKS.set(registry)
+    return registry
+
+
 def reset_registry() -> None:
     """Bind a FRESH, empty active-transaction registry to the current context.
 
@@ -128,6 +144,7 @@ def reset_registry() -> None:
     # callbacks. Each job gets its own isolated after-commit list.
     _AFTER_COMMIT_CALLBACKS.set({})
     _AFTER_ROLLBACK_CALLBACKS.set({})
+    _TRANSACTION_MARKS.set({})
 
 
 class ConnectionResolver:
@@ -274,6 +291,9 @@ class ConnectionResolver:
         connection = self._get_active_connection(connection_name)
         level_before = int(getattr(connection, "transaction_level", 0) or 0)
         connection.commit()
+        self._release_marks(
+            connection_name, int(getattr(connection, "transaction_level", 0) or 0)
+        )
         # Only unpin + return the connection to the pool once the OUTERMOST
         # transaction has committed. ``db.transaction()`` nests (a job's
         # transaction calls a repo/sibling that opens its own) and the
@@ -329,6 +349,38 @@ class ConnectionResolver:
             (level, callback)
         )
         return True
+
+    def transaction_mark(self, connection_name) -> TransactionMark:
+        """The mark of the transaction level open now (``TransactionMark``)."""
+        connection = self._get_active_connection(connection_name)
+        level = int(getattr(connection, "transaction_level", 0) or 0)
+        marks = _get_mark_registry().setdefault(connection_name, {})
+        return marks.setdefault(level, TransactionMark())
+
+    @staticmethod
+    def _release_marks(connection_name: str, level: int) -> None:
+        """The levels above ``level`` committed: a savepoint's mark joins the
+        level it was released into; the outermost one's is settled."""
+        marks = _get_mark_registry().get(connection_name)
+        if not marks:
+            return
+        for ended in sorted((each for each in marks if each > level), reverse=True):
+            mark = marks.pop(ended)
+            if level > 0:
+                mark.release(marks.setdefault(level, TransactionMark()))
+        if not marks:
+            _get_mark_registry().pop(connection_name, None)
+
+    @staticmethod
+    def _undo_marks(connection_name: str, level: int) -> None:
+        """The levels above ``level`` rolled back."""
+        marks = _get_mark_registry().get(connection_name)
+        if not marks:
+            return
+        for ended in [each for each in marks if each > level]:
+            marks.pop(ended).undo()
+        if not marks:
+            _get_mark_registry().pop(connection_name, None)
 
     def _run_after_commit_callbacks(self, connection_name):
         """Drain and invoke the after-commit callbacks for ``connection_name``.
@@ -394,6 +446,9 @@ class ConnectionResolver:
             # transaction. In ``finally``: a rollback that raises at the
             # outermost level must still unpin and hand the pool permit
             # back, or the permit is lost with this context's registry.
+            self._undo_marks(
+                connection_name, int(getattr(connection, "transaction_level", 0) or 0)
+            )
             if getattr(connection, "transaction_level", 0) <= 0:
                 self._remove_active_connection(connection_name)
                 self._safe_close(connection)

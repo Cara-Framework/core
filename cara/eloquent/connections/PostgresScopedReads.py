@@ -22,9 +22,11 @@ from typing import Any, Self
 
 from cara.exceptions import InvalidArgumentException
 
+from ..BeforeRead import settle_before
 from ..Isolation import Isolation
 from ..ReadScope import current_read_scope, read_only_statement
 from .PostgresReadSnapshot import begin_in_snapshot, build_relations, open_session
+from .PreparedStatements import PreparedStatements
 
 
 def scope_snapshot() -> Any:
@@ -100,7 +102,11 @@ class PostgresScopedReads:
         builds once (``BuiltRelation``) is built in the session by the first
         statement that names it and read from there by the later ones. A
         failure aborts that session only (what it built goes with it); the
-        next statement leases another or imports afresh."""
+        next statement leases another or imports afresh.
+
+        What a block owes on a table (``before_read``) is settled before the
+        first statement that names it."""
+        self._settle_owed(query)
         scope = current_read_scope()
         if scope is None:
             return super().statement(query, bindings)
@@ -123,6 +129,25 @@ class PostgresScopedReads:
                 raise
         with read_only_statement(self._connection):
             return super().statement(sql, bindings)
+
+    def prepared_statement(self, query: str, bindings: Any = ()) -> Any:
+        """:meth:`statement`, kept prepared in the session once it comes back
+        (``PreparedStatements``). Inside a read scope an ordinary statement:
+        the scope writes its own text around each one."""
+        if current_read_scope() is not None:
+            return self.statement(query, bindings)
+        self._settle_owed(query)
+        return PreparedStatements.of(self._connection).run(self, query, bindings)
+
+    def _settle_owed(self, query: Any) -> None:
+        """Do what a ``before_read`` block owes on a table ``query`` names. Its
+        statements run on this session, each on a cursor of its own; the one
+        this statement was given is put back."""
+        cursor = self._cursor
+        try:
+            settle_before(query)
+        finally:
+            self._cursor = cursor
 
 
 __all__ = ["PostgresScopedReads", "scope_snapshot"]

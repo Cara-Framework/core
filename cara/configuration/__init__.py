@@ -14,7 +14,7 @@ def config(key, default=None):
     lifecycle error. Returning values from an invented empty singleton made
     required configuration indistinguishable from a missing optional key.
     """
-    if Configuration._instance is None:
+    if not Configuration.is_loaded():
         raise InvalidConfigurationSetupException(
             "Configuration is unavailable before ConfigurationProvider registration"
         )

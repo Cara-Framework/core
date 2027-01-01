@@ -115,6 +115,30 @@ def test_docstrings_and_schema_metadata_are_not_queries(tmp_path: Path) -> None:
     assert _messages(tmp_path) == []
 
 
+def test_the_constants_a_models_metadata_names_are_schema_too(tmp_path: Path) -> None:
+    models = tmp_path / "commons" / "models"
+    write(
+        models / "WidgetIndexes.py",
+        '_STATUS_INDEX = "CREATE INDEX widget_status ON widget (status)"\n'
+        f'_REPORT = "{QUERY}"\n',
+    )
+    write(
+        models / "Widget.py",
+        "from .WidgetIndexes import _REPORT, _STATUS_INDEX\n"
+        "\n"
+        '_NAME_INDEX = "CREATE INDEX widget_name ON widget (name)"\n'
+        "\n"
+        "\n"
+        "class Widget:\n"
+        '    __indexes__ = [{"up": _STATUS_INDEX}, {"up": _NAME_INDEX}]\n',
+    )
+
+    # Only what the metadata names is a declaration: a query kept beside the
+    # DDL is still a stray query.
+    [message] = _messages(tmp_path)
+    assert message.startswith("commons/models/WidgetIndexes.py:2:")
+
+
 def test_exactly_one_documented_query_compiler_is_legal(tmp_path: Path) -> None:
     compiler = (
         "class {name}:\n"

@@ -15,9 +15,10 @@ wrong, whatever executes it later.
 Three exemptions, and only three:
 
 * module/class/function DOCSTRINGS — prose about a query is not a query;
-* SCHEMA METADATA (``__indexes__`` / ``__views__`` assignments) — the model
-  IS the schema's single source of truth (the atlas's migration rule), so
-  its own DDL is a declaration, not a stray query;
+* SCHEMA METADATA (a class's ``__indexes__`` / ``__views__``, and the
+  constants whose text they become, resolved by the migration generator's own
+  ``SchemaMetadata``) — the model IS the schema's single source of truth (the
+  atlas's migration rule), so its own DDL is a declaration, not a stray query;
 * ONE deliberate QUERY COMPILER class per product, opted in by naming
   :data:`QUERY_COMPILER_MARKER` in its docstring. Doctrine allows exactly
   one such class; a second is itself a Finding, so the escape hatch cannot
@@ -43,6 +44,8 @@ from __future__ import annotations
 
 import ast
 import re
+from collections.abc import Iterator
+from pathlib import Path
 
 from cara.architecture._ast_utils import (
     IMPORT_NODE_TYPES,
@@ -55,6 +58,7 @@ from cara.architecture._ast_utils import (
 from cara.architecture._ratchet import _ratchet
 from cara.architecture.Finding import Finding
 from cara.architecture.Manifest import Manifest
+from cara.eloquent import SchemaMetadata
 
 #: ``seam_allowlists`` key holding ``path -> raw-SQL site count`` for a tree a
 #: product adopted the guard over before cleaning it. Shrink-only.
@@ -63,7 +67,7 @@ _ALLOWLIST_KEY = "raw_sql_home"
 #: Docstring marker that opts a class into being THE product's query compiler.
 QUERY_COMPILER_MARKER = "Doctrine §5 query compiler"
 
-EXEC_METHODS = frozenset({"select", "select_one", "statement"})
+EXEC_METHODS = frozenset({"select", "select_one", "select_prepared", "statement"})
 COMPOSE_METHODS = frozenset(
     {"where_raw", "select_raw", "order_by_raw", "group_by_raw", "having_raw", "join_raw"}
 )
@@ -79,7 +83,12 @@ SQL_START = re.compile(
     re.IGNORECASE,
 )
 
-_SCHEMA_METADATA_NAMES = frozenset({"__indexes__", "__views__"})
+#: Where a literal stands in its file: ``(line, column)``.
+_Position = tuple[int, int]
+
+
+def _position(node: ast.expr) -> _Position:
+    return node.lineno, node.col_offset
 
 
 def _bound_name(node: ast.AST | None) -> str | None:
@@ -192,20 +201,24 @@ def _contains_sql_literal(node: ast.Call) -> bool:
     )
 
 
+def _schema_constants(tree: ast.Module, path: Path) -> Iterator[tuple[Path, _Position]]:
+    """``(file, position)`` of each constant the module's classes write their
+    schema from, here or in a sibling. A position, not a node: the resolver
+    parses the sibling itself."""
+    for node in nodes_of(tree, (ast.ClassDef,)):
+        if any(SchemaMetadata.lists(node)):
+            for constant in SchemaMetadata(tree, path, node).constants():
+                yield constant.path.resolve(), _position(constant.node)
+
+
 def _schema_metadata_node_ids(tree: ast.Module) -> set[int]:
-    """Nodes inside an ``__indexes__`` / ``__views__`` declaration."""
-    ids: set[int] = set()
-    for node in all_nodes(tree):
-        if not isinstance(node, (ast.Assign, ast.AnnAssign)) or node.value is None:
-            continue
-        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-        if not any(
-            isinstance(target, ast.Name) and target.id in _SCHEMA_METADATA_NAMES
-            for target in targets
-        ):
-            continue
-        ids.update(id(child) for child in ast.walk(node.value))
-    return ids
+    """Nodes written inside a class's ``__indexes__`` / ``__views__``."""
+    return {
+        id(child)
+        for node in nodes_of(tree, (ast.ClassDef,))
+        for _attribute, value in SchemaMetadata.lists(node)
+        for child in ast.walk(value)
+    }
 
 
 def query_compiler_classes(tree: ast.Module) -> list[ast.ClassDef]:
@@ -218,8 +231,16 @@ def query_compiler_classes(tree: ast.Module) -> list[ast.ClassDef]:
     ]
 
 
-def raw_sql_findings(tree: ast.Module, rel: str) -> list[Finding]:
+def raw_sql_findings(
+    tree: ast.Module,
+    rel: str,
+    *,
+    schema_constants: frozenset[_Position] = frozenset(),
+) -> list[Finding]:
     """Every raw-SQL site in one module, exemptions already applied.
+
+    ``schema_constants`` are where this module's own constants stand that a
+    model, here or in a sibling, writes its schema metadata from.
 
     Public so a product may assert the rule against a synthetic tree without
     reimplementing it — the mistake this scanner replaces.
@@ -258,7 +279,9 @@ def raw_sql_findings(tree: ast.Module, rel: str) -> list[Finding]:
         if id(node) in excluded:
             continue
         text = _literal_text(node)
-        if text and SQL_START.search(text):
+        if not text or not SQL_START.search(text):
+            continue
+        if _position(node) not in schema_constants:
             findings.append(Finding(rel, node.lineno, "SQL literal outside a repository"))
     return findings
 
@@ -272,16 +295,27 @@ class RawSqlHome:
         findings: list[Finding] = []
         counts: dict[str, int] = {}
         compilers: list[str] = []
-        for _path, rel, tree in iter_modules(
-            manifest.roots.scan_dirs("raw_sql_home"), manifest.roots.deployable
-        ):
+        modules = list(
+            iter_modules(
+                manifest.roots.scan_dirs("raw_sql_home"), manifest.roots.deployable
+            )
+        )
+        schema_constants: dict[Path, set[_Position]] = {}
+        for path, _rel, tree in modules:
+            for home, position in _schema_constants(tree, path):
+                schema_constants.setdefault(home, set()).add(position)
+        for path, rel, tree in modules:
             if _path_has_fragment(rel, manifest.raw_sql_homes):
                 continue
             compilers.extend(
                 f"{rel}:{node.lineno} {node.name}"
                 for node in query_compiler_classes(tree)
             )
-            hits = raw_sql_findings(tree, rel)
+            hits = raw_sql_findings(
+                tree,
+                rel,
+                schema_constants=frozenset(schema_constants.get(path.resolve(), ())),
+            )
             if not hits:
                 continue
             # A file the product has NOT pinned reports every site, so the

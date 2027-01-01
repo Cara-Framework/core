@@ -726,6 +726,45 @@ def test_a_performed_rename_still_adds_nothing():
     assert [op.kind for op in operations] == ["rename_column"]
 
 
+def test_a_renamed_columns_old_name_declared_again_is_added_after_the_rename():
+    """The live ``code`` is the one becoming ``sku``. Compared with the new
+    ``code``, it was altered under a name the rename had just taken away."""
+    model = _model(
+        {
+            "sku": _field("string", length=64, nullable=True),
+            "code": _field("text", nullable=True),
+        },
+        renamed={"sku": "code"},
+    )
+    operations, refusals, _ = plan([model], _live({"code": _col(max_length=64)}))
+    assert refusals == []
+    assert [(op.kind, op.key) for op in operations] == [
+        ("rename_column", "product.sku"),
+        ("add_column", "product.code"),
+    ]
+
+
+def test_a_name_another_rename_is_waiting_for_is_left_to_it():
+    """``code`` → ``sku`` and ``old_code`` → ``code``: adding an empty ``code``
+    would strand the rows of ``old_code`` for good."""
+    model = _model(
+        {
+            "sku": _field("string", length=64, nullable=True),
+            "code": _field("string", length=64, nullable=True),
+        },
+        renamed={"sku": "code", "code": "old_code"},
+    )
+    columns = {"code": _col(max_length=64), "old_code": _col(max_length=64)}
+    operations, refusals, _ = plan([model], _live(columns))
+    assert refusals == []
+    assert [op.key for op in operations] == ["product.sku"]
+
+    columns = {"sku": _col(max_length=64), "old_code": _col(max_length=64)}
+    operations, refusals, _ = plan([model], _live(columns))
+    assert refusals == []
+    assert [(op.kind, op.key) for op in operations] == [("rename_column", "product.code")]
+
+
 # ── names past PostgreSQL's 63-byte identifier limit ────────────────────────
 
 

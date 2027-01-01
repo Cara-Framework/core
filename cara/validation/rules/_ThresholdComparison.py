@@ -36,7 +36,7 @@ _OPERATORS: dict[str, Callable[[Any, Any], bool]] = {
 }
 
 
-def compare_to_threshold(rule: str, value: Any, params: dict[str, Any]) -> bool:
+def _compare_to_threshold(rule: str, value: Any, params: dict[str, Any]) -> bool:
     """Judge ``value`` against the ``rule`` argument held in ``params``."""
     threshold = params.get(rule)
     if threshold is None or value is None:

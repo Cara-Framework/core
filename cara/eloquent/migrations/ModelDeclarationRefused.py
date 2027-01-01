@@ -8,7 +8,7 @@ from cara.exceptions import MigrationException
 class ModelDeclarationRefused(MigrationException, RuntimeError):
     """A model declares schema discovery cannot read without importing it: a
     ``field.foreign(...)`` chain, a ``field.check(...)`` or an
-    ``__indexes__`` entry whose arguments do not resolve.
+    ``__indexes__`` / ``__views__`` entry whose arguments do not resolve.
 
     Fatal for the whole discovery run, never "skip this model". Discovery
     tolerates a file it cannot parse at all (it may not be a model), but a

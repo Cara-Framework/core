@@ -15,11 +15,13 @@ drift survive that question:
 
 Both sides are compared as the SERVER spells them. The live side is
 ``pg_get_indexdef``; the declared side is the model's own statement built on
-a session TEMP clone of the table and read back the same way
+a TEMP copy of the table and read back the same way
 (:func:`cara.schema.DeclaredSpelling.normalize_declared_indexes`). A blueprint
 ``field.index([...])`` and a raw ``__indexes__`` statement therefore compare
 by one exact rule, and a declaration that merely READS differently
-(``LOWER(x)`` against the stored ``lower((x)::text)``) is not a change.
+(``LOWER(x)`` against the stored ``lower((x)::text)``) is not a change. A
+declaration the server refuses to build is compared with nothing, and said so
+(:func:`uncompared_indexes`), never passed over.
 
 A changed index is planned as a RESHAPE that never leaves the table without
 it: the declared definition is built CONCURRENTLY under a temporary name next
@@ -41,11 +43,17 @@ from cara.schema.DeclaredIndex import (
     DeclaredIndex,
     _unique_index_preflight,
     declared_indexes,
+    index_parts,
     index_shape,
     quoted_name,
     stored_name,
 )
-from cara.schema.LiveSchema import LiveSchema, sql_literal
+from cara.schema.LiveSchema import (
+    LiveSchema,
+    declared_renames,
+    renamed_body,
+    sql_literal,
+)
 from cara.schema.Operation import ADDITIVE, LOCKING, Operation
 
 
@@ -70,7 +78,7 @@ class IndexDrift:
     index: DeclaredIndex
     live_definition: str
     #: The server's spelling of the declaration; None when the probe could
-    #: not build it — then the definition is never called changed.
+    #: not build it (:func:`uncompared_indexes` reports that one).
     wanted_definition: str | None
     invalid: bool
     #: The live definition re-spelled by the probe — the fixpoint the
@@ -130,6 +138,25 @@ def drifted_indexes(model: dict, table: str, live: LiveSchema) -> list[IndexDrif
     return drifts
 
 
+def uncompared_indexes(model: dict, table: str, live: LiveSchema) -> list[str]:
+    """Declared indexes the database has by name and nothing was compared for.
+
+    One sentence per reason the server gave, naming its indexes: a role
+    without TEMP refuses every one of a table for the same reason.
+    """
+    declared = {index.name for index in declared_indexes(model, table)}
+    by_reason: dict[str, list[str]] = {}
+    for name, reason in (live.uncompared_indexes or {}).get(table, {}).items():
+        if name in declared:
+            by_reason.setdefault(reason, []).append(name)
+    return [
+        f"{table}: index {', '.join(sorted(names))} is in the database by name, "
+        f"but whether it is the declared one is unknown: the server would not "
+        f"build the declaration on a copy of the table ({reason})"
+        for reason, names in sorted(by_reason.items())
+    ]
+
+
 def reshape_scaffolding(model: dict, table: str, live: LiveSchema) -> set[str]:
     """Temporary reshape indexes that belong to a reshape still to finish.
 
@@ -156,6 +183,23 @@ def _foreign_key_preflight(name: str) -> tuple[str, str]:
     )
 
 
+def _restored_definition(table: str, drift: IndexDrift, renamed: dict[str, str]) -> str:
+    """The statement a swap's reverse rebuilds the old index with.
+
+    The database's own text, except where the same plan renames a column: a
+    rollback is newest first, so the reverse runs while the column still has
+    its new name, which the probe already spelled the old index with.
+    """
+    parts = index_parts(drift.live_respelled) if renamed else None
+    if parts is None:
+        return drift.live_definition
+    unique, rest = parts
+    return (
+        f"CREATE {'UNIQUE ' if unique else ''}INDEX "
+        f'{quoted_name(drift.index.name)} ON "{table}"{rest}'
+    )
+
+
 def _swap(
     table: str,
     drift: IndexDrift,
@@ -163,9 +207,12 @@ def _swap(
     *,
     live_constraint: bool,
     constraint_definition: str | None,
+    renamed: dict[str, str],
 ) -> Operation:
     """Drop the old index and give the built one its name, in one transaction."""
-    name, old = drift.index.name, drift.live_definition
+    name, old = drift.index.name, _restored_definition(table, drift, renamed)
+    if constraint_definition:
+        constraint_definition = renamed_body(constraint_definition, renamed)
     # The names the statements carry; ``name`` / ``temp`` stay the catalogue
     # spellings for keys and prose.
     q, t = quoted_name(name), quoted_name(temp)
@@ -274,6 +321,7 @@ def changed_indexes(model: dict, table: str, live: LiveSchema) -> list[Operation
     unique_constraints = (live.unique_constraints or {}).get(table, set())
     backing = (live.constraint_indexes or {}).get(table, set())
     constraint_definitions = (live.constraint_definitions or {}).get(table, {})
+    renamed = declared_renames(model, live.tables.get(table, {}))
 
     operations: list[Operation] = []
     for drift in drifted_indexes(model, table, live):
@@ -332,6 +380,7 @@ def changed_indexes(model: dict, table: str, live: LiveSchema) -> list[Operation
                 temp,
                 live_constraint=name in unique_constraints,
                 constraint_definition=constraint_definitions.get(name),
+                renamed=renamed,
             )
         )
     return operations
@@ -344,4 +393,5 @@ __all__ = [
     "reshape_index_name",
     "reshape_scaffolding",
     "stored_name",
+    "uncompared_indexes",
 ]

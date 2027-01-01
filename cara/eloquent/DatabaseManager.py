@@ -144,6 +144,13 @@ class DatabaseManager:
         resolver = self._ensure_resolver()
         return resolver.after_rollback(connection_name, callback)
 
+    def transaction_mark(self, connection=None):
+        """The mark of the transaction level open now: ``mark.undone`` says later
+        whether what was done here was rolled back since (``TransactionMark``).
+        Refused outside a transaction."""
+        connection_name = self._resolve_connection_name(connection)
+        return self._ensure_resolver().transaction_mark(connection_name)
+
     def transaction_level(self, connection=None) -> int:
         """Return the open transaction depth on the context-pinned connection.
 
@@ -402,13 +409,26 @@ class DatabaseManager:
         transaction's commit/rollback path owns its lifecycle).
         """
 
+        return self._rows("statement", query, bindings, connection)
+
+    def select_prepared(self, query, bindings=(), connection=None):
+        """:meth:`select` for a statement that costs more to plan than to run:
+        a session that meets its text again keeps it prepared
+        (``cara.eloquent.connections.PreparedStatements``). A plain binding is
+        part of the text, a :class:`~cara.eloquent.Parameter.Parameter` changes
+        from run to run. A kept plan is memory of its session, so this is for
+        the few statements that earn it."""
+        return self._rows("prepared_statement", query, bindings, connection)
+
+    def _rows(self, runner, query, bindings, connection):
+        """The rows of ``query``, run by the connection's method ``runner``."""
         connection_name = self._resolve_connection_name(connection)
         resolver = self._ensure_resolver()
         in_active_txn = _get_registry().get(connection_name) is not None
         conn = resolver._create_connection_instance(connection_name)
         try:
             conn.set_cursor()
-            conn.statement(query, bindings)
+            getattr(conn, runner)(query, bindings)
             rows = conn._cursor.fetchall() if conn._cursor else []
             return [dict(row) for row in rows]
         finally:

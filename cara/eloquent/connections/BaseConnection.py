@@ -5,6 +5,8 @@ from typing import Self
 
 from cara.facades import Log
 
+from ..Parameter import Parameter
+
 
 class BaseConnection:
     """
@@ -113,6 +115,17 @@ class BaseConnection:
         # or if LOG_DB_QUERIES is enabled via logging config
         if self.full_details and self.full_details.get("log_queries", False):
             self.log(query, query_time_ms=f"{elapsed_ms:.2f}")
+
+    def prepared_statement(self, query, bindings=()):
+        """:meth:`statement`, for a driver that keeps no statement prepared:
+        a ``Parameter`` is the value it holds."""
+        return self.statement(
+            query,
+            [
+                binding.value if isinstance(binding, Parameter) else binding
+                for binding in bindings
+            ],
+        )
 
     def has_global_connection(self):
         """Check if there's a global connection - removed circular dependency"""

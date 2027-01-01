@@ -4,7 +4,8 @@ A partition is storage of its parent, never a table a model owns. Left in the
 introspection it would be an orphan table, and every index Postgres attached
 to it an orphan index. ``cara.schema.LiveSchema.introspect`` therefore reads
 the partitioning here (parent -> ``{"key": pg_get_partkeydef, "children":
-{partition: pg_get_expr(relpartbound)}}``) and drops every partition from the
+{partition: pg_get_expr(relpartbound)}, "storage": {partition: {parameter:
+value}}}``, the last for the partitions that carry any) and drops every partition from the
 per-table maps; ``cara.schema.PartitionDrift`` compares the shape it keeps
 with the model's ``__partition__``.
 """
@@ -27,6 +28,7 @@ _PER_TABLE = (
     "index_definitions",
     "invalid_indexes",
     "column_statistics",
+    "extended_statistics",
 )
 
 
@@ -41,11 +43,12 @@ def read_partitioning(run, schema_literal: str) -> dict[str, dict]:
         )
         or []
     ):
-        partitioning[row["table_name"]] = {"key": row["key_def"], "children": {}}
+        partitioning[row["table_name"]] = _shape(row["key_def"])
     for row in (
         run(
             "SELECT p.relname AS parent_name, c.relname AS partition_name, "
-            "pg_get_expr(c.relpartbound, c.oid) AS bound "
+            "pg_get_expr(c.relpartbound, c.oid) AS bound, "
+            "c.reloptions AS storage "
             "FROM pg_inherits i "
             "JOIN pg_class c ON c.oid = i.inhrelid "
             "JOIN pg_class p ON p.oid = i.inhparent "
@@ -54,10 +57,17 @@ def read_partitioning(run, schema_literal: str) -> dict[str, dict]:
         )
         or []
     ):
-        partitioning.setdefault(row["parent_name"], {"key": None, "children": {}})[
-            "children"
-        ][row["partition_name"]] = row["bound"]
+        shape = partitioning.setdefault(row["parent_name"], _shape(None))
+        shape["children"][row["partition_name"]] = row["bound"]
+        if row.get("storage"):
+            shape["storage"][row["partition_name"]] = dict(
+                option.split("=", 1) for option in row["storage"]
+            )
     return partitioning
+
+
+def _shape(key: str | None) -> dict:
+    return {"key": key, "children": {}, "storage": {}}
 
 
 def without_partitions(live, partitioning: dict[str, dict]):

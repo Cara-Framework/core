@@ -11,6 +11,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "HasRelationships": (".HasRelationships", "HasRelationships"),
     "MakesPrunable": (".MakesPrunable", "MakesPrunable"),
     "MakesPublicId": (".MakesPublicId", "MakesPublicId"),
+    "minting_public_ids": (".MakesPublicId", "minting_public_ids"),
 }
 
 __all__ = [
@@ -18,6 +19,7 @@ __all__ = [
     "HasRelationships",
     "MakesPrunable",
     "MakesPublicId",
+    "minting_public_ids",
 ]
 
 _install_lazy_exports(__name__, _LAZY_EXPORTS)

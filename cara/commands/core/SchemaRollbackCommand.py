@@ -42,6 +42,7 @@ from cara.schema import (
     STATUS_REVERSED,
     has_nothing_to_undo,
     reverse_preflight,
+    runs_concurrently,
 )
 
 _APPLY_LOCK_TIMEOUT_MS = 5000
@@ -263,16 +264,21 @@ class SchemaRollbackCommand(CommandBase):
         reverse and the ledger update share one transaction. ``CONCURRENTLY``
         cannot run inside one; it runs under the connection's configured
         session ``lock_timeout`` and is marked once it has succeeded.
+
+        Function bodies are not checked, as in a restored dump: the text is the
+        server's own, and newest first a wrapper comes back before the function
+        it selects from, whose result still is the newer one.
         """
         statement = row["reverse_sql"]
         budget = self._budget_ms()
-        if "CONCURRENTLY" in statement.upper():
+        if runs_concurrently(statement):
             self._run_concurrently(statement, budget)
             self._mark_reversed(plan_id, row["operation_key"])
             return
         with DB.transaction():
             DB.statement(f"SET LOCAL lock_timeout = '{_APPLY_LOCK_TIMEOUT_MS}ms'")
             DB.statement(f"SET LOCAL statement_timeout = {budget}")
+            DB.statement("SET LOCAL check_function_bodies = off")
             DB.statement(statement)
             self._mark_reversed(plan_id, row["operation_key"])
 

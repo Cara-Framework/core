@@ -499,9 +499,11 @@ Raw SQL — executing (`DB.select` / `DB.statement` / a `DatabaseManager`
 instance / a DB-API `cursor`) and composing (`.where_raw` and friends), plus a
 bare SQL string literal — only inside a path declared in `raw_sql_homes`
 (default: any `repositories` directory and `commons/gates/persistence`). Three
-exemptions: docstrings, `__indexes__` / `__views__` schema metadata, and ONE
-query-compiler class per product whose docstring names `Doctrine §5 query
-compiler`. A second such class is itself a finding. Adoption over an unclean
+exemptions: docstrings, `__indexes__` / `__views__` schema metadata (with the
+constants its entries are written from: the class's, the module's, or a
+sibling module's imported by name — the migration generator and this scanner
+read them through one resolver, `SchemaMetadata`), and ONE query-compiler class
+per product whose docstring names `Doctrine §5 query compiler`. A second such class is itself a finding. Adoption over an unclean
 tree uses the exact, shrink-only `raw_sql_home` census.
 
 ### `model_query_discipline`

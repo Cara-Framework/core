@@ -7,6 +7,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "Storage": (".Storage", "Storage"),
     "StorageContract": (".contracts", "StorageContract"),
     "StorageProvider": (".StorageProvider", "StorageProvider"),
+    "StoredEntry": (".contracts", "StoredEntry"),
 }
 
 __all__ = [
@@ -14,6 +15,7 @@ __all__ = [
     "Storage",
     "StorageContract",
     "StorageProvider",
+    "StoredEntry",
 ]
 
 _install_lazy_exports(__name__, _LAZY_EXPORTS)

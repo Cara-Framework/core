@@ -84,3 +84,28 @@ def test_another_columns_backfill_does_not_defer_the_check(monkeypatch):
     )
     assert code == 1
     assert len(queried) == 1
+
+
+def test_a_check_over_a_column_filled_above_is_asked_at_apply(monkeypatch):
+    """The fill comes first in the plan, so today's NULL rows prove nothing."""
+    validate = Operation(
+        kind="validate_check",
+        table="users",
+        key="users:users_token_floor_check:validate",
+        forward_sql='ALTER TABLE "users" VALIDATE CONSTRAINT "users_token_floor_check"',
+        reverse_sql=None,
+        safety=LOCKING,
+        reason="prove the existing rows satisfy the attached CHECK",
+        preflight_sql='SELECT 1 FROM "users" WHERE NOT (token_floor_version > 0) LIMIT 1',
+        preflight_failure="users holds rows violating users_token_floor_check",
+    )
+
+    code, text, queried = _run(monkeypatch, [_backfill(), validate])
+    assert (code, queried) == (0, [])
+    assert "preflight runs at apply, after the backfill above" in text
+
+    # Another column's fill says nothing of this one, nor one that comes later.
+    for operations in ([_backfill("users.role"), validate], [validate, _backfill()]):
+        code, text, queried = _run(monkeypatch, operations)
+        assert (code, len(queried)) == (1, 1)
+        assert "users_token_floor_check" in text
